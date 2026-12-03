@@ -233,8 +233,12 @@ pub fn render(
         None => items.get(cursor).map_or("Details", |n| n.as_str()),
     };
     let list = pane(&list_title, list_body, list_w, focus == Focus::List, t);
+    let detail_title = match s.detail_filter.as_str() {
+        "" => detail_title.to_string(),
+        query => format!("{detail_title}  /{query}"),
+    };
     let det = pane(
-        detail_title,
+        &detail_title,
         detail_body,
         detail_w,
         focus == Focus::Detail,

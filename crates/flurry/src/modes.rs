@@ -91,6 +91,7 @@ struct View {
     tab: Tab,
     cursor: usize,
     filter: String,
+    detail_filter: String,
     scroll: usize,
 }
 
@@ -109,6 +110,8 @@ pub struct State {
     pub buffer: String,
     /// Name search applied to the active list.
     pub filter: String,
+    /// Search applied to the detail lines, only while the details have focus.
+    pub detail_filter: String,
     /// Entity a followed link opens; the caller resolves it with `resolve`.
     pub goto: Option<String>,
     /// One-shot message for the status line.
@@ -136,6 +139,7 @@ impl State {
             detail_top: 0,
             buffer: String::new(),
             filter: String::new(),
+            detail_filter: String::new(),
             goto: None,
             notice: None,
             picker: None,
@@ -157,6 +161,7 @@ impl State {
         self.focus = Focus::List;
         self.scroll = 0;
         self.filter.clear();
+        self.detail_filter.clear();
     }
 
     fn follow(&mut self, link: &Link) {
@@ -164,11 +169,29 @@ impl State {
             tab: self.tab,
             cursor: self.cursor(),
             filter: self.filter.clone(),
+            detail_filter: self.detail_filter.clone(),
             scroll: self.scroll,
         });
         self.switch(link.tab);
         self.focus = Focus::Detail;
         self.goto = Some(link.name.clone());
+    }
+
+    // The search of the focused pane.
+    fn search_text(&self) -> &str {
+        match self.focus {
+            Focus::List => &self.filter,
+            Focus::Detail => &self.detail_filter,
+        }
+    }
+
+    // Gives the list the focus back, dropping the detail search.
+    fn focus_list(&mut self) {
+        if !self.detail_filter.is_empty() {
+            self.detail_filter.clear();
+            self.scroll = 0;
+        }
+        self.focus = Focus::List;
     }
 
     // Opens or closes the lineage tree of the selected role.
@@ -191,6 +214,7 @@ impl State {
     fn back(&mut self) {
         if let Some(v) = self.history.pop() {
             (self.tab, self.filter, self.scroll) = (v.tab, v.filter, v.scroll);
+            self.detail_filter = v.detail_filter;
             self.cursors[v.tab.index()] = v.cursor;
             self.focus = Focus::Detail;
         }
@@ -226,9 +250,12 @@ pub enum Key {
     /// `Ctrl+o`: back to where the last followed link was opened.
     Back,
     HalfDown,
+    /// Also clears the input line while typing.
     HalfUp,
     PageDown,
     PageUp,
+    /// `Ctrl+w`: deletes the last word of the input line.
+    DeleteWord,
 }
 
 // Pure transition so mode behavior is testable without a terminal; `size` is the length of the focused pane
@@ -293,13 +320,19 @@ pub fn handle_key(mut s: State, key: Key, size: usize, page: usize, line: Option
         }
         (Mode::Normal, Key::Char('G')) => move_to(&mut s, |_| last),
         (Mode::Normal, Key::Char('q')) => s.quit = true,
-        (Mode::Normal, Key::Char('/')) => (s.mode, s.buffer) = (Mode::Insert, s.filter.clone()),
+        (Mode::Normal, Key::Char('/')) => {
+            (s.mode, s.buffer) = (Mode::Insert, s.search_text().to_string())
+        }
         (Mode::Normal, Key::Char(':')) => (s.mode, s.buffer) = (Mode::Command, String::new()),
         (Mode::Normal, Key::Tab) => s.switch(next),
         (Mode::Normal, Key::BackTab) => s.switch(prev),
         (Mode::Normal, Key::Char(c @ '1'..='3')) => s.switch(Tab::ALL[c as usize - '1' as usize]),
         (Mode::Normal, Key::Char('l' | ' ') | Key::Right | Key::Enter) => match (s.focus, line) {
-            (Focus::Detail, Some(Line { fold: Some(f), .. })) => s.toggle(f),
+            (Focus::Detail, Some(Line { fold: Some(f), .. })) => {
+                if s.detail_filter.is_empty() {
+                    s.toggle(f)
+                }
+            }
             (Focus::Detail, Some(Line { link: Some(l), .. })) => s.follow(l),
             _ if matches!(key, Key::Char(' ')) => {}
             _ => s.focus = Focus::Detail,
@@ -307,7 +340,11 @@ pub fn handle_key(mut s: State, key: Key, size: usize, page: usize, line: Option
         (Mode::Normal, Key::Char('L')) => s.set_lineage(true),
         (Mode::Normal, Key::Char('H')) => s.set_lineage(false),
         (Mode::Normal, Key::Backspace | Key::Back) => s.back(),
-        (Mode::Normal, Key::Char('h') | Key::Left) => s.focus = Focus::List,
+        (Mode::Normal, Key::Char('h') | Key::Left) => s.focus_list(),
+        (Mode::Normal, Key::Esc) if !s.detail_filter.is_empty() => {
+            s.detail_filter.clear();
+            s.scroll = 0;
+        }
         (Mode::Normal, Key::Esc) if s.focus == Focus::Detail => s.focus = Focus::List,
         (Mode::Normal, Key::Esc) => {
             s.filter.clear();
@@ -315,8 +352,9 @@ pub fn handle_key(mut s: State, key: Key, size: usize, page: usize, line: Option
         }
         (Mode::Normal, _) => {}
         (Mode::Insert, Key::Esc) => {
-            s.filter.clear();
-            (s.mode, s.buffer, s.cursors[i]) = (Mode::Normal, String::new(), 0);
+            s.buffer.clear();
+            search(&mut s);
+            s.mode = Mode::Normal;
         }
         (Mode::Command, Key::Esc) => (s.mode, s.buffer) = (Mode::Normal, String::new()),
         (Mode::Insert, Key::Enter) => s.mode = Mode::Normal,
@@ -326,6 +364,16 @@ pub fn handle_key(mut s: State, key: Key, size: usize, page: usize, line: Option
         }
         (_, Key::Backspace) => {
             s.buffer.pop();
+            search(&mut s);
+        }
+        (_, Key::DeleteWord) => {
+            let word = |c: char| !c.is_whitespace();
+            let kept = s.buffer.trim_end().trim_end_matches(word).len();
+            s.buffer.truncate(kept);
+            search(&mut s);
+        }
+        (_, Key::HalfUp) => {
+            s.buffer.clear();
             search(&mut s);
         }
         (_, Key::Char(c)) => {
@@ -361,12 +409,19 @@ fn move_to(s: &mut State, f: impl Fn(usize) -> usize) {
     }
 }
 
-// Typing in search mode filters the list live.
+// Typing in search mode filters the focused pane live.
 fn search(s: &mut State) {
-    if s.mode == Mode::Insert {
-        s.filter = s.buffer.clone();
-        s.cursors[s.tab.index()] = 0;
+    if s.mode != Mode::Insert {
+        return;
     }
+    match s.focus {
+        Focus::List => {
+            s.filter = s.buffer.clone();
+            s.cursors[s.tab.index()] = 0;
+        }
+        Focus::Detail => s.detail_filter = s.buffer.clone(),
+    }
+    s.scroll = 0;
 }
 
 #[cfg(test)]
@@ -501,6 +556,38 @@ mod tests {
         assert_eq!((s.mode, s.filter.as_str()), (Mode::Normal, "x"));
         let s = press(s, &[Key::Esc]);
         assert_eq!(s.filter, "");
+    }
+
+    #[test]
+    fn ctrl_w_deletes_a_word_and_ctrl_u_the_whole_search() {
+        let typed = "/data read  ".chars().map(Key::Char).collect::<Vec<_>>();
+        let s = press(start(), &typed);
+        let s = press(s, &[Key::DeleteWord]);
+        assert_eq!((s.mode, s.filter.as_str()), (Mode::Insert, "data "));
+        let s = press(s, &[Key::DeleteWord, Key::DeleteWord]);
+        assert_eq!(s.filter, "");
+        let s = press(s, &[Key::Char('é'), Key::Char('x'), Key::HalfUp]);
+        assert_eq!((s.mode, s.filter.as_str()), (Mode::Insert, ""));
+    }
+
+    #[test]
+    fn search_in_the_details_leaves_the_list_alone() {
+        let s = press(
+            start(),
+            &[
+                Key::Char('j'),
+                Key::Char('l'),
+                Key::Char('/'),
+                Key::Char('x'),
+            ],
+        );
+        assert_eq!((s.detail_filter.as_str(), s.filter.as_str()), ("x", ""));
+        assert_eq!(s.cursor(), 1);
+        let s = press(s, &[Key::Enter, Key::Esc]);
+        assert_eq!((s.focus, s.detail_filter.as_str()), (Focus::Detail, ""));
+        let s = press(s, &[Key::Char('/'), Key::Char('x'), Key::Enter]);
+        let s = press(s, &[Key::Char('h')]);
+        assert_eq!((s.focus, s.detail_filter.as_str()), (Focus::List, ""));
     }
 
     #[test]

@@ -759,8 +759,16 @@ async fn run_tui(
         let cursor = s.cursor().min(items.len().saturating_sub(1));
         s.cursors[s.tab.index()] = cursor;
         let lines = match table.rows.get(cursor) {
-            Some(row) => detail::lines(store, &*graph, entity, &table, row, &s.expanded)
-                .map_err(std::io::Error::other)?,
+            Some(row) => detail::lines(
+                store,
+                &*graph,
+                entity,
+                &table,
+                row,
+                &s.expanded,
+                &s.detail_filter,
+            )
+            .map_err(std::io::Error::other)?,
             None => Vec::new(),
         };
         let detail: Vec<String> = lines.iter().map(|l| l.text.clone()).collect();
@@ -788,6 +796,7 @@ async fn run_tui(
             KeyCode::Char('u') if k.modifiers.contains(KeyModifiers::CONTROL) => Key::HalfUp,
             KeyCode::Char('f') if k.modifiers.contains(KeyModifiers::CONTROL) => Key::PageDown,
             KeyCode::Char('b') if k.modifiers.contains(KeyModifiers::CONTROL) => Key::PageUp,
+            KeyCode::Char('w') if k.modifiers.contains(KeyModifiers::CONTROL) => Key::DeleteWord,
             KeyCode::Char(c) => Key::Char(c),
             KeyCode::Up => Key::Up,
             KeyCode::Down => Key::Down,

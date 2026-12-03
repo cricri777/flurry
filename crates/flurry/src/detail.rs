@@ -21,14 +21,18 @@ fn plain(text: String) -> Line {
 }
 
 // Grants of a role grouped by object type, one fold line per type; `expanded` types also list their grants.
-fn grant_lines(store: &Store, role: &str, expanded: &[String]) -> Result<Vec<Line>, String> {
+fn grant_lines(
+    store: &Store,
+    role: &str,
+    is_open: &dyn Fn(&str) -> bool,
+) -> Result<Vec<Line>, String> {
     let Some(rows) = store.grants(role)? else {
         return Ok(vec![plain("grants: not collected, press R to sync".into())]);
     };
     let mut out = vec![plain(format!("grants ({}):", rows.len()))];
     for group in rows.chunk_by(|a, b| a[0] == b[0]) {
         let kind = &group[0][0];
-        let open = expanded.contains(kind);
+        let open = is_open(kind);
         out.push(Line {
             text: format!("{} {kind} ({})", if open { "▾" } else { "▸" }, group.len()),
             link: None,
@@ -56,9 +60,8 @@ fn grant_lines(store: &Store, role: &str, expanded: &[String]) -> Result<Vec<Lin
 }
 
 // Roles inheriting `role`, as a tree under a fold line; the tree is only listed when `expanded`.
-fn lineage_lines(graph: &Graph, role: &str, expanded: &[String]) -> Vec<Line> {
+fn lineage_lines(graph: &Graph, role: &str, open: bool) -> Vec<Line> {
     let tree = graph.lineage(role);
-    let open = expanded.iter().any(|f| f == LINEAGE);
     let roots = tree.iter().filter(|n| !n.repeated).count();
     let mut out = vec![Line {
         text: format!("{} lineage ({roots})", if open { "▾" } else { "▸" }),
@@ -117,7 +120,26 @@ fn tab_of(entity: Entity) -> Tab {
     }
 }
 
+// Lines containing `query` ignoring case, each preceded by the less indented lines it sits under.
+fn matching(lines: Vec<Line>, query: &str) -> Vec<Line> {
+    let query = query.to_lowercase();
+    let mut parents: Vec<(usize, Line)> = Vec::new();
+    let mut out = Vec::new();
+    for line in lines {
+        let indent = line.text.len() - line.text.trim_start().len();
+        parents.retain(|(i, _)| *i < indent);
+        if line.text.to_lowercase().contains(&query) {
+            out.extend(parents.drain(..).map(|(_, parent)| parent));
+            out.push(line);
+        } else {
+            parents.push((indent, line));
+        }
+    }
+    out
+}
+
 // Detail lines of one list row: its columns, then the related entities; roles add their inheritance chains.
+// A non-empty `query` keeps only the matching lines, searching inside folds too.
 pub fn lines(
     store: &Store,
     graph: &Graph,
@@ -125,7 +147,9 @@ pub fn lines(
     table: &Table,
     row: &[String],
     expanded: &[String],
+    query: &str,
 ) -> Result<Vec<Line>, String> {
+    let is_open = |fold: &str| !query.is_empty() || expanded.iter().any(|f| f == fold);
     let mut out: Vec<Line> = table
         .headers
         .iter()
@@ -171,9 +195,12 @@ pub fn lines(
     }
     if matches!(entity, Entity::Roles) {
         out.push(plain(String::new()));
-        out.extend(lineage_lines(graph, &row[0], expanded));
+        out.extend(lineage_lines(graph, &row[0], is_open(LINEAGE)));
         out.push(plain(String::new()));
-        out.extend(grant_lines(store, &row[0], expanded)?);
+        out.extend(grant_lines(store, &row[0], &is_open)?);
+    }
+    if !query.is_empty() {
+        out = matching(out, query);
     }
     Ok(out)
 }
@@ -197,6 +224,7 @@ mod tests {
             &table,
             &["ANALYST".into(), "SECURITYADMIN".into()],
             &[],
+            "",
         )
         .unwrap();
         assert_eq!(out[0].text, "owner: SECURITYADMIN");
@@ -221,6 +249,7 @@ mod tests {
                 &table,
                 &["ANALYST".into()],
                 expanded,
+                "",
             )
             .unwrap()
             .into_iter()
@@ -233,6 +262,40 @@ mod tests {
         let open = text(&[LINEAGE.to_string()]);
         let at = open.iter().position(|l| l == "▾ lineage (2)").unwrap();
         assert_eq!(open[at + 1..at + 3], ["  LEAD", "    ADMIN"]);
+    }
+
+    #[test]
+    fn search_keeps_matches_under_their_headers_and_looks_inside_folds() {
+        let mut graph = Graph::default();
+        graph.add_role_edge("LEAD", "ANALYST");
+        graph.add_role_edge("ADMIN", "LEAD");
+        let table = Table {
+            headers: vec!["name".into()],
+            rows: vec![],
+        };
+        let out: Vec<String> = lines(
+            &Store::in_memory(),
+            &graph,
+            Entity::Roles,
+            &table,
+            &["ANALYST".into()],
+            &[],
+            "admin",
+        )
+        .unwrap()
+        .into_iter()
+        .map(|l| l.text)
+        .collect();
+        assert_eq!(
+            out,
+            [
+                "inherited by (2):",
+                "  ADMIN",
+                "▾ lineage (2)",
+                "  LEAD",
+                "    ADMIN"
+            ]
+        );
     }
 
     #[test]
@@ -262,6 +325,7 @@ mod tests {
             &table,
             &["ANALYST".into()],
             &[],
+            "",
         )
         .unwrap();
         let link = |text: &str| {
@@ -316,7 +380,8 @@ mod tests {
         };
         store.save("test", &snapshot).unwrap();
         let texts = |expanded: &[String]| -> Vec<String> {
-            let out = grant_lines(&store, "ANALYST", expanded).unwrap();
+            let out =
+                grant_lines(&store, "ANALYST", &|f| expanded.contains(&f.to_string())).unwrap();
             out.into_iter().map(|l| l.text).collect()
         };
         assert_eq!(
@@ -340,7 +405,7 @@ mod tests {
                 "    USAGE on WH_A",
             ]
         );
-        let out = grant_lines(&store, "ANALYST", &["WAREHOUSE".into()]).unwrap();
+        let out = grant_lines(&store, "ANALYST", &|f| f == "WAREHOUSE").unwrap();
         assert_eq!(out[1].fold.as_deref(), Some("DATABASE"));
         assert_eq!(out.last().unwrap().link.as_ref().unwrap().name, "WH_A");
     }
@@ -348,7 +413,7 @@ mod tests {
     #[test]
     fn grants_of_an_older_snapshot_are_not_collected() {
         let store = Store::in_memory();
-        let out = grant_lines(&store, "ANALYST", &[]).unwrap();
+        let out = grant_lines(&store, "ANALYST", &|_| false).unwrap();
         assert_eq!(out[0].text, "grants: not collected, press R to sync");
     }
 
@@ -374,11 +439,19 @@ mod tests {
             headers: vec!["name".into()],
             rows: vec![],
         };
-        lines(&store, graph, Entity::Users, &table, &["JANE".into()], &[])
-            .unwrap()
-            .into_iter()
-            .map(|l| l.text)
-            .collect()
+        lines(
+            &store,
+            graph,
+            Entity::Users,
+            &table,
+            &["JANE".into()],
+            &[],
+            "",
+        )
+        .unwrap()
+        .into_iter()
+        .map(|l| l.text)
+        .collect()
     }
 
     #[test]

@@ -46,6 +46,11 @@ expect "4/5" small_tui 2 '\x06'
 expect "2/5" small_tui 2 '\x04'
 expect "1/5" small_tui 2 '\x06' '\x02'
 expect "3/5" small_tui 2 '\x06' '\x15'
+expect "/data " python3 "$skill/tui.py" "$flurry" / 'data read' '\x17'
+! python3 "$skill/tui.py" "$flurry" / 'data read' '\x17' | grep -qF "/data read" || { echo "FAIL: Ctrl+w did not delete a word"; exit 1; }
+! python3 "$skill/tui.py" "$flurry" / 'data read' '\x15' | grep -qF "/data" || { echo "FAIL: Ctrl+u did not clear the search"; exit 1; }
+expect "▾ TABLE (2)" python3 "$skill/tui.py" "$flurry" 2 j j l / customers
+expect "2/5" python3 "$skill/tui.py" "$flurry" 2 j l / zzz '\r'
 expect "No snapshot yet: press R to sync" tui_empty
 picker=$(tui_empty R)
 for needle in "Sync from profile" "prod" "dev" "Esc/q cancel"; do
