@@ -291,6 +291,12 @@ pub fn render(
         None if window.is_some() => "Esc/q hide  x cancel",
         None if s.sync_status.is_some() => &background,
         None if s.picker.is_some() => "j/k ^d/^u choose  Enter sync  Esc/q cancel",
+        None if s.focus == Focus::Detail && !s.detail_filter.is_empty() => {
+            "n/N match  Enter open  y copy  / search  Esc clear  q quit"
+        }
+        None if s.focus == Focus::List && !s.filter.is_empty() => {
+            "n/N match  l detail  y copy  / search  Esc clear  q quit"
+        }
         None if s.focus == Focus::Detail => {
             "Enter open/fold  L/H lineage  ^O back  y copy  h list  / search  R sync  q quit"
         }

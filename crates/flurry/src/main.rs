@@ -772,6 +772,9 @@ async fn run_tui(
             None => Vec::new(),
         };
         let detail: Vec<String> = lines.iter().map(|l| l.text.clone()).collect();
+        s.hits = (0..detail.len())
+            .filter(|&i| detail::is_match(&detail[i], &s.detail_filter))
+            .collect();
         let (w, h) = terminal::size()?;
         let out = ui::render(&items, &detail, &mut s, w as usize, h as usize, theme);
         // Overwrite in place instead of clearing the screen, so the spinner does not flicker.

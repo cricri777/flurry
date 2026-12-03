@@ -112,6 +112,8 @@ pub struct State {
     pub filter: String,
     /// Search applied to the detail lines, only while the details have focus.
     pub detail_filter: String,
+    /// Detail lines matching `detail_filter`, without their headers; set by the caller.
+    pub hits: Vec<usize>,
     /// Entity a followed link opens; the caller resolves it with `resolve`.
     pub goto: Option<String>,
     /// One-shot message for the status line.
@@ -140,6 +142,7 @@ impl State {
             buffer: String::new(),
             filter: String::new(),
             detail_filter: String::new(),
+            hits: Vec::new(),
             goto: None,
             notice: None,
             picker: None,
@@ -182,6 +185,31 @@ impl State {
         match self.focus {
             Focus::List => &self.filter,
             Focus::Detail => &self.detail_filter,
+        }
+    }
+
+    // Selects the next or previous search match of the focused pane, wrapping around.
+    fn next_match(&mut self, forward: bool, size: usize) {
+        if self.search_text().is_empty() {
+            return;
+        }
+        match self.focus {
+            Focus::List if size > 0 => {
+                let step = if forward { 1 } else { size - 1 };
+                self.cursors[self.tab.index()] = (self.cursor() + step) % size;
+                self.scroll = 0;
+            }
+            Focus::List => {}
+            Focus::Detail => {
+                let hit = if forward {
+                    let next = self.hits.iter().find(|&&i| i > self.scroll);
+                    next.or(self.hits.first())
+                } else {
+                    let previous = self.hits.iter().rfind(|&&i| i < self.scroll);
+                    previous.or(self.hits.last())
+                };
+                self.scroll = hit.copied().unwrap_or(self.scroll);
+            }
         }
     }
 
@@ -319,6 +347,7 @@ pub fn handle_key(mut s: State, key: Key, size: usize, page: usize, line: Option
             move_to(&mut s, |n| jump(key, n, page, last))
         }
         (Mode::Normal, Key::Char('G')) => move_to(&mut s, |_| last),
+        (Mode::Normal, Key::Char(c @ ('n' | 'N'))) => s.next_match(c == 'n', size),
         (Mode::Normal, Key::Char('q')) => s.quit = true,
         (Mode::Normal, Key::Char('/')) => {
             (s.mode, s.buffer) = (Mode::Insert, s.search_text().to_string())
@@ -357,7 +386,13 @@ pub fn handle_key(mut s: State, key: Key, size: usize, page: usize, line: Option
             s.mode = Mode::Normal;
         }
         (Mode::Command, Key::Esc) => (s.mode, s.buffer) = (Mode::Normal, String::new()),
-        (Mode::Insert, Key::Enter) => s.mode = Mode::Normal,
+        (Mode::Insert, Key::Enter) => {
+            s.mode = Mode::Normal;
+            // Lands on the first match rather than on the header above it.
+            if s.focus == Focus::Detail && !s.detail_filter.is_empty() {
+                s.scroll = s.hits.first().copied().unwrap_or(0);
+            }
+        }
         (Mode::Command, Key::Enter) => {
             s.quit = matches!(s.buffer.as_str(), "q" | "quit");
             (s.mode, s.buffer) = (Mode::Normal, String::new());
@@ -588,6 +623,27 @@ mod tests {
         let s = press(s, &[Key::Char('/'), Key::Char('x'), Key::Enter]);
         let s = press(s, &[Key::Char('h')]);
         assert_eq!((s.focus, s.detail_filter.as_str()), (Focus::List, ""));
+    }
+
+    #[test]
+    fn n_cycles_through_the_matches_of_the_focused_pane() {
+        let s = press(start(), &[Key::Char('j'), Key::Char('n')]);
+        assert_eq!(s.cursor(), 1);
+        let s = press(start(), &[Key::Char('/'), Key::Char('x'), Key::Enter]);
+        let s = press(s, &[Key::Char('N')]);
+        assert_eq!(s.cursor(), 2);
+        let s = press(s, &[Key::Char('n')]);
+        assert_eq!(s.cursor(), 0);
+        let mut s = press(start(), &[Key::Char('l'), Key::Char('/'), Key::Char('x')]);
+        s.hits = vec![1, 3];
+        let s = press(s, &[Key::Enter]);
+        assert_eq!(s.scroll, 1);
+        let s = press(s, &[Key::Char('n')]);
+        assert_eq!(s.scroll, 3);
+        let s = press(s, &[Key::Char('n')]);
+        assert_eq!(s.scroll, 1);
+        let s = press(s, &[Key::Char('N')]);
+        assert_eq!(s.scroll, 3);
     }
 
     #[test]

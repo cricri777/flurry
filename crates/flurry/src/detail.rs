@@ -120,15 +120,19 @@ fn tab_of(entity: Entity) -> Tab {
     }
 }
 
-// Lines containing `query` ignoring case, each preceded by the less indented lines it sits under.
+/// Whether `text` contains `query`, ignoring case.
+pub fn is_match(text: &str, query: &str) -> bool {
+    text.to_lowercase().contains(&query.to_lowercase())
+}
+
+// The lines matching `query`, each preceded by the less indented lines it sits under.
 fn matching(lines: Vec<Line>, query: &str) -> Vec<Line> {
-    let query = query.to_lowercase();
     let mut parents: Vec<(usize, Line)> = Vec::new();
     let mut out = Vec::new();
     for line in lines {
         let indent = line.text.len() - line.text.trim_start().len();
         parents.retain(|(i, _)| *i < indent);
-        if line.text.to_lowercase().contains(&query) {
+        if is_match(&line.text, query) {
             out.extend(parents.drain(..).map(|(_, parent)| parent));
             out.push(line);
         } else {

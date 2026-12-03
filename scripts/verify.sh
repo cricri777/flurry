@@ -51,6 +51,9 @@ expect "/data " python3 "$skill/tui.py" "$flurry" / 'data read' '\x17'
 ! python3 "$skill/tui.py" "$flurry" / 'data read' '\x15' | grep -qF "/data" || { echo "FAIL: Ctrl+u did not clear the search"; exit 1; }
 expect "▾ TABLE (2)" python3 "$skill/tui.py" "$flurry" 2 j j l / customers
 expect "2/5" python3 "$skill/tui.py" "$flurry" 2 j l / zzz '\r'
+expect "2/3" python3 "$skill/tui.py" "$flurry" 2 / in '\r' n
+expect "3/3" python3 "$skill/tui.py" "$flurry" 2 / in '\r' N
+expect "Copied SALES.PUBLIC.ORDERS" python3 "$skill/tui.py" "$flurry" 2 j j l / sales.public. '\r' n y
 expect "No snapshot yet: press R to sync" tui_empty
 picker=$(tui_empty R)
 for needle in "Sync from profile" "prod" "dev" "Esc/q cancel"; do
