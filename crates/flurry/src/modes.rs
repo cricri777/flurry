@@ -298,14 +298,14 @@ pub fn handle_key(mut s: State, key: Key, size: usize, page: usize, line: Option
         let (finished, shown) = (status.finished, status.shown);
         if shown {
             match key {
-                Key::Char('x') if !finished => {
-                    s.sync_status = None;
-                    s.notice = Some("Sync cancelled".into());
-                }
                 Key::Char('x') | Key::Esc | Key::Char('q') | Key::Enter if finished => {
                     s.sync_status = None
                 }
-                Key::Esc | Key::Char('q') => status.shown = false,
+                Key::Char('x') | Key::Esc | Key::Char('q') => {
+                    s.sync_status = None;
+                    s.notice = Some("Sync cancelled".into());
+                }
+                Key::Char('b') => status.shown = false,
                 _ => {}
             }
             return s;
@@ -760,13 +760,11 @@ mod tests {
     }
 
     #[test]
-    fn open_sync_window_swallows_keys_and_esc_hides_it_without_cancelling() {
+    fn open_sync_window_swallows_keys_and_b_hides_it_without_cancelling() {
         let s = press(syncing(true), &[Key::Char('R'), Key::Enter, Key::Tab]);
         assert!(s.sync_status.as_ref().is_some_and(|st| st.shown) && s.picker.is_none());
-        let hidden = press(s.clone(), &[Key::Esc]);
-        assert!(hidden.sync_status.as_ref().is_some_and(|st| !st.shown));
-        let hidden = press(s, &[Key::Char('q')]);
-        assert!(hidden.sync_status.is_some() && !hidden.quit);
+        let hidden = press(s, &[Key::Char('b')]);
+        assert!(hidden.sync_status.is_some_and(|st| !st.shown));
     }
 
     #[test]
@@ -780,10 +778,16 @@ mod tests {
     }
 
     #[test]
-    fn x_cancels_a_running_sync_from_the_window_or_behind_the_views() {
-        for shown in [true, false] {
-            let s = press(syncing(shown), &[Key::Char('x')]);
-            assert!(s.sync_status.is_none() && s.notice.as_deref() == Some("Sync cancelled"));
+    fn esc_q_or_x_in_the_window_and_x_behind_the_views_cancel_a_running_sync() {
+        for (shown, key) in [
+            (true, Key::Esc),
+            (true, Key::Char('q')),
+            (true, Key::Char('x')),
+            (false, Key::Char('x')),
+        ] {
+            let s = press(syncing(shown), &[key]);
+            assert!(s.sync_status.is_none() && !s.quit);
+            assert_eq!(s.notice.as_deref(), Some("Sync cancelled"));
         }
     }
 
