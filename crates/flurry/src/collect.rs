@@ -1,5 +1,6 @@
 use crate::session::{Rows, Session};
 use crate::store::Entity;
+use futures_util::{StreamExt, TryStreamExt, stream};
 
 type Field = Option<String>;
 
@@ -106,11 +107,10 @@ fn short(sql: &str) -> String {
     }
 }
 
-// Runs a statement, logging it and its row count.
+// Runs a statement, logging it with its row count in one line since statements run concurrently.
 async fn run(s: &Session, log: Log<'_>, sql: &str) -> Result<Rows, String> {
-    log(&format!("> {}", short(sql)));
     let r = s.query(sql).await?;
-    log(&format!("  {} rows", r.rows.len()));
+    log(&format!("> {}: {} rows", short(sql), r.rows.len()));
     Ok(r)
 }
 
@@ -325,9 +325,9 @@ fn warehouse_at(r: &Rows, i: usize) -> Warehouse {
 }
 
 /// Ok with the message when access was denied, so the dataset is recorded as failed; Err for any other error, which aborts.
-fn access_denied(e: String) -> Result<String, String> {
+fn access_denied(e: String, hint: &str) -> Result<String, String> {
     let lower = e.to_lowercase();
-    let msg = format!("{e} (the active role needs access to SNOWFLAKE.ACCOUNT_USAGE)");
+    let msg = format!("{e} ({hint})");
     if lower.contains("does not exist or not authorized")
         || lower.contains("insufficient privileges")
     {
@@ -395,50 +395,133 @@ fn role_grants(r: &Rows) -> Vec<Grant> {
 }
 
 /// Number of "Collecting ..." steps `collect` logs, for the TUI progress bar.
-pub const STEPS: usize = 5;
+pub const STEPS: usize = 2;
 
-/// Collects a full metadata snapshot; access denied on an ACCOUNT_USAGE grant dataset records it as failed, any other error aborts.
+// Above this many roles one bulk ACCOUNT_USAGE read beats two SHOW GRANTS per role.
+const FANOUT_MAX_ROLES: usize = 1000;
+const CONCURRENCY: usize = 16;
+
+const GRANT_DATASETS: [&str; 3] = ["role_edges", "warehouse_privileges", "role_grants"];
+
+/// Collects a full metadata snapshot; access denied on a grant dataset records it as failed, any other error aborts.
 pub async fn collect(s: &Session, log: Log<'_>) -> Result<Snapshot, String> {
+    let started = std::time::Instant::now();
     let mut snap = Snapshot::default();
 
-    let id = run(s, log, IDENTITY_SQL).await?;
+    log("Collecting users, roles and warehouses...");
+    let (id, users, roles, warehouses) = tokio::try_join!(
+        run(s, log, IDENTITY_SQL),
+        show_paged(s, log, "USERS"),
+        show_paged(s, log, "ROLES"),
+        run(s, log, "SHOW WAREHOUSES"),
+    )?;
     snap.account = id.get(0, "account").unwrap_or_default();
     snap.active_role = id.get(0, "role").unwrap_or_default();
     snap.fingerprint = fingerprint(&id);
-
-    log("Collecting users...");
-    let r = show_paged(s, log, "USERS").await?;
-    for i in 0..r.rows.len() {
-        snap.users.push(user_at(&r, i));
+    snap.users = (0..users.rows.len()).map(|i| user_at(&users, i)).collect();
+    snap.roles = (0..roles.rows.len()).map(|i| role_at(&roles, i)).collect();
+    snap.warehouses = (0..warehouses.rows.len())
+        .map(|i| warehouse_at(&warehouses, i))
+        .collect();
+    for (name, source, rows) in [
+        ("users", "SHOW USERS", snap.users.len()),
+        ("roles", "SHOW ROLES", snap.roles.len()),
+        ("warehouses", "SHOW WAREHOUSES", snap.warehouses.len()),
+    ] {
+        snap.datasets.push(dataset(name, source, None, rows));
     }
-    snap.datasets
-        .push(dataset("users", "SHOW USERS", None, snap.users.len()));
 
-    log("Collecting roles...");
-    let r = show_paged(s, log, "ROLES").await?;
-    for i in 0..r.rows.len() {
-        snap.roles.push(role_at(&r, i));
+    if snap.roles.len() <= FANOUT_MAX_ROLES {
+        log("Collecting grants...");
+        show_grants(s, log, &mut snap).await?;
+    } else {
+        log("Collecting grants from ACCOUNT_USAGE (can take a few minutes)...");
+        usage_grants(s, log, &mut snap).await?;
     }
-    snap.datasets
-        .push(dataset("roles", "SHOW ROLES", None, snap.roles.len()));
-
-    log("Collecting warehouses...");
-    let r = run(s, log, "SHOW WAREHOUSES").await?;
-    for i in 0..r.rows.len() {
-        snap.warehouses.push(warehouse_at(&r, i));
-    }
-    snap.datasets.push(dataset(
-        "warehouses",
-        "SHOW WAREHOUSES",
-        None,
-        snap.warehouses.len(),
+    log(&format!(
+        "Collected in {:.1}s",
+        started.elapsed().as_secs_f32()
     ));
+    Ok(snap)
+}
 
-    log("Collecting user-role grants (can take a few minutes)...");
+// Current grants from two SHOW GRANTS per role, run concurrently; they need no warehouse.
+async fn show_grants(s: &Session, log: Log<'_>, snap: &mut Snapshot) -> Result<(), String> {
+    let sql: Vec<String> = snap
+        .roles
+        .iter()
+        .flat_map(|r| {
+            let q = quote_ident(&r.name);
+            [
+                format!("SHOW GRANTS TO ROLE {q}"),
+                format!("SHOW GRANTS OF ROLE {q}"),
+            ]
+        })
+        .collect();
+    log(&format!(
+        "> SHOW GRANTS TO ROLE / OF ROLE for {} roles",
+        snap.roles.len()
+    ));
+    // Collected first: a lazy closure here makes the sync future fail the `Send` check of `tokio::spawn`.
+    let queries: Vec<_> = sql.iter().map(|q| s.query(q)).collect();
+    let results: Result<Vec<Rows>, String> = stream::iter(queries)
+        .buffered(CONCURRENCY)
+        .try_collect()
+        .await;
+    let (to, of) = ("SHOW GRANTS TO ROLE", "SHOW GRANTS OF ROLE");
+    match results {
+        Ok(results) => {
+            log(&format!(
+                "  {} rows",
+                results.iter().map(|r| r.rows.len()).sum::<usize>()
+            ));
+            for (role, pair) in snap.roles.iter().zip(results.chunks(2)) {
+                let (edges, privileges) = split_role_grants(&pair[0]);
+                snap.role_edges.extend(edges);
+                snap.warehouse_privileges.extend(privileges);
+                snap.grants.extend(role_grants(&pair[0]));
+                snap.user_roles.extend(role_holders(&role.name, &pair[1]).0);
+            }
+            let rows = [
+                snap.role_edges.len(),
+                snap.warehouse_privileges.len(),
+                snap.grants.len(),
+            ];
+            snap.datasets
+                .push(dataset("user_roles", of, None, snap.user_roles.len()));
+            for (name, rows) in GRANT_DATASETS.iter().zip(rows) {
+                snap.datasets.push(dataset(name, to, None, rows));
+            }
+        }
+        Err(e) => {
+            let msg = access_denied(e, "a role may have been dropped during the sync")?;
+            snap.datasets.push(failed("user_roles", of, None, &msg));
+            for name in GRANT_DATASETS {
+                snap.datasets.push(failed(name, to, None, &msg));
+            }
+        }
+    }
+    Ok(())
+}
+
+const USAGE_HINT: &str = "the active role needs access to SNOWFLAKE.ACCOUNT_USAGE";
+
+// Bulk grants from ACCOUNT_USAGE: one slow read each, up to USAGE_LATENCY minutes old.
+async fn usage_grants(s: &Session, log: Log<'_>, snap: &mut Snapshot) -> Result<(), String> {
+    let (users, roles) = tokio::join!(
+        run(
+            s,
+            log,
+            "SELECT TO_VARCHAR(CREATED_ON) AS CREATED_ON, ROLE, GRANTEE_NAME, GRANTED_BY FROM SNOWFLAKE.ACCOUNT_USAGE.GRANTS_TO_USERS WHERE DELETED_ON IS NULL"
+        ),
+        run(
+            s,
+            log,
+            "SELECT TO_VARCHAR(CREATED_ON) AS CREATED_ON, PRIVILEGE, GRANTED_ON, TABLE_CATALOG, TABLE_SCHEMA, NAME, GRANTEE_NAME, GRANT_OPTION, GRANTED_BY FROM SNOWFLAKE.ACCOUNT_USAGE.GRANTS_TO_ROLES WHERE DELETED_ON IS NULL AND GRANTED_TO = 'ROLE'"
+        ),
+    );
     let src = "ACCOUNT_USAGE.GRANTS_TO_USERS";
-    match run(s, log, "SELECT TO_VARCHAR(CREATED_ON) AS CREATED_ON, ROLE, GRANTEE_NAME, GRANTED_BY FROM SNOWFLAKE.ACCOUNT_USAGE.GRANTS_TO_USERS WHERE DELETED_ON IS NULL")
-        .await
-    {
+    match users {
         Ok(r) => {
             for i in 0..r.rows.len() {
                 snap.user_roles.push(UserRole {
@@ -459,46 +542,34 @@ pub async fn collect(s: &Session, log: Log<'_>) -> Result<Snapshot, String> {
             "user_roles",
             src,
             Some(USAGE_LATENCY),
-            &access_denied(e)?,
+            &access_denied(e, USAGE_HINT)?,
         )),
     }
 
-    log("Collecting role grants (can take a few minutes)...");
     let src = "ACCOUNT_USAGE.GRANTS_TO_ROLES";
-    match run(s, log, "SELECT TO_VARCHAR(CREATED_ON) AS CREATED_ON, PRIVILEGE, GRANTED_ON, TABLE_CATALOG, TABLE_SCHEMA, NAME, GRANTEE_NAME, GRANT_OPTION, GRANTED_BY FROM SNOWFLAKE.ACCOUNT_USAGE.GRANTS_TO_ROLES WHERE DELETED_ON IS NULL AND GRANTED_TO = 'ROLE'")
-        .await
-    {
+    match roles {
         Ok(r) => {
             (snap.role_edges, snap.warehouse_privileges) = split_role_grants(&r);
             snap.grants = role_grants(&r);
-            snap.datasets.push(dataset(
-                "role_edges",
-                src,
-                Some(USAGE_LATENCY),
+            let rows = [
                 snap.role_edges.len(),
-            ));
-            snap.datasets.push(dataset(
-                "warehouse_privileges",
-                src,
-                Some(USAGE_LATENCY),
                 snap.warehouse_privileges.len(),
-            ));
-            snap.datasets.push(dataset(
-                "role_grants",
-                src,
-                Some(USAGE_LATENCY),
                 snap.grants.len(),
-            ));
+            ];
+            for (name, rows) in GRANT_DATASETS.iter().zip(rows) {
+                snap.datasets
+                    .push(dataset(name, src, Some(USAGE_LATENCY), rows));
+            }
         }
         Err(e) => {
-            let msg = access_denied(e)?;
-            for name in ["role_edges", "warehouse_privileges", "role_grants"] {
+            let msg = access_denied(e, USAGE_HINT)?;
+            for name in GRANT_DATASETS {
                 snap.datasets
                     .push(failed(name, src, Some(USAGE_LATENCY), &msg));
             }
         }
     }
-    Ok(snap)
+    Ok(())
 }
 
 #[cfg(test)]
@@ -509,17 +580,174 @@ mod tests {
     fn only_access_denied_is_recorded_as_failed() {
         assert!(
             access_denied(
-                "SQL compilation error: Object 'X' does not exist or not authorized.".into()
+                "SQL compilation error: Object 'X' does not exist or not authorized.".into(),
+                USAGE_HINT
             )
             .is_ok()
         );
         assert!(
             access_denied(
-                "SQL access control error: Insufficient privileges to operate on schema".into()
+                "SQL access control error: Insufficient privileges to operate on schema".into(),
+                USAGE_HINT
             )
             .is_ok()
         );
-        assert!(access_denied("Cannot reach Snowflake: timeout".into()).is_err());
+        assert!(access_denied("Cannot reach Snowflake: timeout".into(), USAGE_HINT).is_err());
+    }
+
+    type Answer = Result<(Vec<&'static str>, Vec<Vec<&'static str>>), &'static str>;
+
+    // Answers every statement from `answer(sql)` as (columns, rows), or fails it with the given message.
+    fn mock(answer: fn(&str) -> Answer) -> Session {
+        use std::io::{Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                std::thread::spawn(move || {
+                    let mut s = stream.unwrap();
+                    let (mut req, mut buf) = (Vec::new(), [0u8; 4096]);
+                    let body = loop {
+                        let n = s.read(&mut buf).unwrap();
+                        req.extend_from_slice(&buf[..n]);
+                        let text = String::from_utf8_lossy(&req);
+                        if let Some((head, body)) = text.split_once("\r\n\r\n") {
+                            let len: usize = head
+                                .lines()
+                                .find_map(|l| {
+                                    l.to_ascii_lowercase()
+                                        .strip_prefix("content-length: ")?
+                                        .parse()
+                                        .ok()
+                                })
+                                .unwrap();
+                            if body.len() >= len {
+                                break body.to_string();
+                            }
+                        }
+                    };
+                    let v: serde_json::Value = serde_json::from_str(&body).unwrap();
+                    let out = match answer(v["sqlText"].as_str().unwrap()) {
+                        Ok((cols, rows)) => serde_json::json!({"success": true, "data": {
+                            "rowtype": cols.iter().map(|c| serde_json::json!({"name": c})).collect::<Vec<_>>(),
+                            "rowset": rows,
+                        }}),
+                        Err(message) => serde_json::json!({"success": false, "message": message}),
+                    }
+                    .to_string();
+                    let _ = s.write_all(
+                        format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{out}", out.len()).as_bytes(),
+                    );
+                });
+            }
+        });
+        Session::for_test(base)
+    }
+
+    fn account(sql: &str) -> Answer {
+        Ok(match sql {
+            IDENTITY_SQL => (vec!["ACCOUNT", "ROLE"], vec![vec!["AB123", "AUDITOR"]]),
+            s if s.starts_with("SHOW USERS") => (vec!["name"], vec![vec!["JANE"]]),
+            s if s.starts_with("SHOW ROLES") => {
+                (vec!["name"], vec![vec!["ANALYST"], vec!["READER"]])
+            }
+            "SHOW WAREHOUSES" => (vec!["name"], vec![vec!["WH_A"]]),
+            "SHOW GRANTS TO ROLE \"ANALYST\"" => (
+                vec!["privilege", "granted_on", "name", "grantee_name"],
+                vec![vec!["USAGE", "ROLE", "READER", "ANALYST"]],
+            ),
+            "SHOW GRANTS TO ROLE \"READER\"" => (
+                vec!["privilege", "granted_on", "name", "grantee_name"],
+                vec![
+                    vec!["USAGE", "WAREHOUSE", "WH_A", "READER"],
+                    vec!["SELECT", "TABLE", "DB.S.T", "READER"],
+                ],
+            ),
+            "SHOW GRANTS OF ROLE \"ANALYST\"" => (
+                vec!["role", "granted_to", "grantee_name"],
+                vec![vec!["ANALYST", "USER", "JANE"]],
+            ),
+            "SHOW GRANTS OF ROLE \"READER\"" => (
+                vec!["role", "granted_to", "grantee_name"],
+                vec![vec!["READER", "ROLE", "ANALYST"]],
+            ),
+            _ => return Err("unexpected statement"),
+        })
+    }
+
+    #[tokio::test]
+    async fn sync_collects_grants_from_show_commands_only() {
+        let snap = collect(&mock(account), &|_| {}).await.unwrap();
+        assert_eq!(
+            (snap.account.as_str(), snap.active_role.as_str()),
+            ("AB123", "AUDITOR")
+        );
+        assert_eq!(
+            (snap.users.len(), snap.roles.len(), snap.warehouses.len()),
+            (1, 2, 1)
+        );
+        assert_eq!(snap.user_roles.len(), 1);
+        assert_eq!(
+            (
+                snap.user_roles[0].user.as_str(),
+                snap.user_roles[0].role.as_str()
+            ),
+            ("JANE", "ANALYST")
+        );
+        assert_eq!(snap.role_edges.len(), 1);
+        assert_eq!(
+            (
+                snap.role_edges[0].parent.as_str(),
+                snap.role_edges[0].child.as_str()
+            ),
+            ("ANALYST", "READER")
+        );
+        assert_eq!(snap.warehouse_privileges.len(), 1);
+        assert_eq!(snap.grants.len(), 3);
+        assert_eq!(snap.datasets.len(), 7);
+        assert!(
+            snap.datasets
+                .iter()
+                .all(|d| d.error.is_none() && d.latency_minutes.is_none())
+        );
+    }
+
+    #[tokio::test]
+    async fn denied_show_grants_marks_the_grant_datasets_failed() {
+        fn denied(sql: &str) -> Answer {
+            if sql.starts_with("SHOW GRANTS OF") {
+                return Err("Role 'READER' does not exist or not authorized.");
+            }
+            account(sql)
+        }
+        let snap = collect(&mock(denied), &|_| {}).await.unwrap();
+        let failed: Vec<&str> = snap
+            .datasets
+            .iter()
+            .filter(|d| d.error.is_some())
+            .map(|d| d.name.as_str())
+            .collect();
+        assert_eq!(
+            failed,
+            [
+                "user_roles",
+                "role_edges",
+                "warehouse_privileges",
+                "role_grants"
+            ]
+        );
+        assert_eq!(snap.roles.len(), 2);
+    }
+
+    #[tokio::test]
+    async fn other_errors_abort_the_sync() {
+        fn broken(sql: &str) -> Answer {
+            if sql.starts_with("SHOW GRANTS") {
+                return Err("Internal error");
+            }
+            account(sql)
+        }
+        assert!(collect(&mock(broken), &|_| {}).await.is_err());
     }
 
     fn rows<const N: usize>(cols: [&str; N], data: &[[&str; N]]) -> Rows {

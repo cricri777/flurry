@@ -9,13 +9,13 @@ Reference for the queries Flurry runs and the schema it stores; the rules are in
 | User | name, created_on, default_role if visible, disabled if visible, comment if visible | `SHOW USERS` |
 | Account role | name, created_on, owner/comment if visible, system/custom marker if derivable | `SHOW ROLES` |
 | Virtual warehouse | name, owner, type, size, created_on, comment; runtime state is volatile | `SHOW WAREHOUSES` |
-| User-role assignment | user, role, grant timestamp, grantor where available, expiry where available | `SNOWFLAKE.ACCOUNT_USAGE.GRANTS_TO_USERS`; targeted `SHOW GRANTS TO USER` |
-| Role hierarchy edge | parent role, inherited child role, grant timestamp, grant option, grantor where available | `SNOWFLAKE.ACCOUNT_USAGE.GRANTS_TO_ROLES`; targeted `SHOW GRANTS TO ROLE` |
-| Warehouse privilege | role, warehouse, privilege, grant option, grantor and grant time where available | `SNOWFLAKE.ACCOUNT_USAGE.GRANTS_TO_ROLES`; targeted `SHOW GRANTS ON WAREHOUSE` / `SHOW GRANTS TO ROLE` |
+| User-role assignment | user, role, grant timestamp, grantor where available, expiry where available | `SHOW GRANTS OF ROLE`; bulk `SNOWFLAKE.ACCOUNT_USAGE.GRANTS_TO_USERS` |
+| Role hierarchy edge | parent role, inherited child role, grant timestamp, grant option, grantor where available | `SHOW GRANTS TO ROLE`; bulk `SNOWFLAKE.ACCOUNT_USAGE.GRANTS_TO_ROLES` |
+| Warehouse privilege | role, warehouse, privilege, grant option, grantor and grant time where available | `SHOW GRANTS TO ROLE`; bulk `SNOWFLAKE.ACCOUNT_USAGE.GRANTS_TO_ROLES` |
 
 ## Bulk queries
 
-Use explicit column lists, keep only current grants (`DELETED_ON IS NULL`), and preserve `CREATED_ON`, `MODIFIED_ON`, `GRANTED_BY` and `GRANT_OPTION` when available.
+Used only for very large accounts (see [Sync](usage.md#sync)). Use explicit column lists, keep only current grants (`DELETED_ON IS NULL`), and preserve `CREATED_ON`, `MODIFIED_ON`, `GRANTED_BY` and `GRANT_OPTION` when available.
 
 ```sql
 SELECT CREATED_ON, ROLE, GRANTEE_NAME, GRANTED_BY
@@ -48,6 +48,7 @@ SHOW GRANTS ON WAREHOUSE <quoted_warehouse_identifier>;
 - `SHOW WAREHOUSES` lists only warehouses the active role can access.
 - `SHOW USERS` may return `NULL` properties without the right visibility privileges.
 - `SHOW USERS` and `SHOW ROLES` paginate with `LIMIT ... FROM ...`.
+- `SHOW GRANTS` has no row cap unless `LIMIT` is given, and without `MANAGE GRANTS` returns only objects the active role has a privilege on.
 
 ## Freshness
 

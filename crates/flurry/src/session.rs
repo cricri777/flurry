@@ -157,6 +157,15 @@ async fn post(req: reqwest::RequestBuilder) -> Result<Value, String> {
 }
 
 impl Session {
+    #[cfg(test)]
+    pub fn for_test(base: String) -> Self {
+        Self {
+            http: reqwest::Client::new(),
+            base,
+            token: "t".into(),
+        }
+    }
+
     /// Reuses a cached session token while it is valid, otherwise logs in with the configured authenticator.
     pub async fn connect(
         c: &Connection,

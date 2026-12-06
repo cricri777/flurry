@@ -23,7 +23,7 @@ flurry [command]
 | `flurry users\|roles\|warehouses list [-s <text>] [-f table\|json\|csv]` | Lists entities from the latest snapshot, offline. |
 
 - Only `sync`, `refresh`, `connection test` and `R` in the TUI contact Snowflake; everything else is local.
-- `refresh --all` gives current (not up to 120 min delayed) grants for the entities already listed, but costs a few `SHOW` per entity; entities no longer visible are skipped, and `sync` is faster and also finds new ones.
+- `refresh --all` re-reads the entities already listed one by one; entities no longer visible are skipped, and `sync` is faster and also finds new ones.
 - `refresh` stops if the login's account fingerprint differs from the latest snapshot's; run `sync` to start a new snapshot.
 - Progress goes to stderr and results to stdout; errors exit with status 1.
 
@@ -38,7 +38,7 @@ flurry [command]
 - `y` copies the name of the selected row, or the value of the selected detail line, to the clipboard through the terminal (OSC 52).
 - `--theme terminal|latte|frappe|macchiato|mocha` (or `FLURRY_THEME`, or `theme` in the [config file](#flurry-configuration)) picks the colors; `terminal` (default) follows the terminal's palette and the others are [Catppuccin](https://catppuccin.com) flavors in truecolor.
 - A user's details list `USAGE` access per warehouse (`ACCESS`, `NO ACCESS`, `UNKNOWN / INCOMPLETE`), like `flurry access`.
-- `R` opens a profile picker over the connections of the [Snowflake config](#snowflake-configuration) (`j`/`k` choose, `Enter` syncs, `Esc` or `q` cancels). The sync runs in the background and a window shows a spinner, a step bar (`[████░░░░░░] 2/5 roles`) and the log; `Esc` or `q` hides it and you keep browsing while the status line shows the progress, `R` reopens it, `x` cancels, and `Enter` closes it when done. A sync finished while hidden reports in the status line; the new snapshot is then loaded, also from an empty database. The TUI cannot ask for an MFA passcode, so set `passcode` in the connection or reuse the cached login of a previous `flurry sync`.
+- `R` opens a profile picker over the connections of the [Snowflake config](#snowflake-configuration) (`j`/`k` choose, `Enter` syncs, `Esc` or `q` cancels). The sync runs in the background and a window shows a spinner, a step bar (`[█████░░░░░] 2/2 grants`) and the log; `Esc` or `q` hides it and you keep browsing while the status line shows the progress, `R` reopens it, `x` cancels, and `Enter` closes it when done. A sync finished while hidden reports in the status line; the new snapshot is then loaded, also from an empty database. The TUI cannot ask for an MFA passcode, so set `passcode` in the connection or reuse the cached login of a previous `flurry sync`.
 - `/` filters the focused pane (`Esc` clears it): the list by name, or the detail lines, including folded ones, until you leave the details.
 - `n`/`N` select the next/previous match of the focused pane, wrapping around.
 - `:q` or `q` quits.
@@ -46,12 +46,11 @@ flurry [command]
 
 ## Sync
 
-- A sync collects `SHOW USERS`, `SHOW ROLES` and `SHOW WAREHOUSES` (paged), then the grants from `SNOWFLAKE.ACCOUNT_USAGE`.
-- The active role therefore needs access to `SNOWFLAKE.ACCOUNT_USAGE` and a warehouse for those queries.
-- Grant data can be up to 120 minutes old; `status` labels it.
-- The `ACCOUNT_USAGE` grant queries can take several minutes on large accounts; flurry polls until Snowflake returns the result and the TUI sync pane says so.
+- A sync runs `SHOW USERS`, `SHOW ROLES` and `SHOW WAREHOUSES` (paged) concurrently, then `SHOW GRANTS TO ROLE` and `SHOW GRANTS OF ROLE` for every role, 16 at a time; this takes a few seconds, needs no warehouse and gives current grants.
+- Without `MANAGE GRANTS`, `SHOW GRANTS` lists only the objects the active role can see, so the grants may be incomplete.
+- Above 1000 roles the grants come from `SNOWFLAKE.ACCOUNT_USAGE` instead: the active role then needs access to it and a warehouse, the queries can take several minutes (flurry polls until Snowflake returns the result) and the data can be up to 120 minutes old; `status` labels it.
 - A snapshot is written in one transaction, so a failed sync keeps the previous snapshot.
-- If the active role is denied access to an `ACCOUNT_USAGE` grant view, the snapshot is still saved, `status` shows that dataset as `FAILED` with the error (its data is unknown, not empty) and `sync` exits with status 1; any other error aborts the sync.
+- If the active role is denied a grant query, the snapshot is still saved, `status` shows that dataset as `FAILED` with the error (its data is unknown, not empty) and `sync` exits with status 1; any other error aborts the sync.
 - Only `SHOW` and `SELECT` statements are ever sent, and user email addresses are not collected.
 
 ## Local files
