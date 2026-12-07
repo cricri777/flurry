@@ -274,7 +274,7 @@ fn user_grants(user: &str, r: &Rows) -> Vec<UserRole> {
             user: user.into(),
             role: r.get(i, "role").unwrap_or_default(),
             granted_by: r.get(i, "granted_by"),
-            created_on: r.get(i, "created_on"),
+            created_on: r.time(i, "created_on"),
         })
         .collect()
 }
@@ -284,7 +284,7 @@ fn role_holders(role: &str, r: &Rows) -> (Vec<UserRole>, Vec<RoleEdge>) {
     let (mut users, mut parents) = (Vec::new(), Vec::new());
     for i in 0..r.rows.len() {
         let grantee = r.get(i, "grantee_name").unwrap_or_default();
-        let (granted_by, created_on) = (r.get(i, "granted_by"), r.get(i, "created_on"));
+        let (granted_by, created_on) = (r.get(i, "granted_by"), r.time(i, "created_on"));
         match r.get(i, "granted_to").as_deref() {
             Some("USER") => users.push(UserRole {
                 user: grantee,
@@ -310,7 +310,7 @@ fn user_at(r: &Rows, i: usize) -> User {
         login_name: r.get(i, "login_name"),
         default_role: r.get(i, "default_role"),
         disabled: r.get(i, "disabled"),
-        created_on: r.get(i, "created_on"),
+        created_on: r.time(i, "created_on"),
     }
 }
 
@@ -318,7 +318,7 @@ fn role_at(r: &Rows, i: usize) -> Role {
     Role {
         name: r.get(i, "name").unwrap_or_default(),
         owner: r.get(i, "owner"),
-        created_on: r.get(i, "created_on"),
+        created_on: r.time(i, "created_on"),
         comment: r.get(i, "comment"),
         assigned_to_users: r.get(i, "assigned_to_users"),
     }
@@ -330,7 +330,7 @@ fn warehouse_at(r: &Rows, i: usize) -> Warehouse {
         owner: r.get(i, "owner"),
         kind: r.get(i, "type"),
         size: r.get(i, "size"),
-        created_on: r.get(i, "created_on"),
+        created_on: r.time(i, "created_on"),
         comment: r.get(i, "comment"),
     }
 }
@@ -361,7 +361,7 @@ fn split_role_grants(r: &Rows) -> (Vec<RoleEdge>, Vec<WarehousePrivilege>) {
                 parent: grantee,
                 child: name,
                 granted_by: r.get(i, "granted_by"),
-                created_on: r.get(i, "created_on"),
+                created_on: r.time(i, "created_on"),
             });
         } else if on.as_deref() == Some("WAREHOUSE") {
             privileges.push(WarehousePrivilege {
@@ -552,7 +552,7 @@ async fn usage_grants(s: &Session, log: Log<'_>, snap: &mut Snapshot) -> Result<
                     user: r.get(i, "grantee_name").unwrap_or_default(),
                     role: r.get(i, "role").unwrap_or_default(),
                     granted_by: r.get(i, "granted_by"),
-                    created_on: r.get(i, "created_on"),
+                    created_on: r.time(i, "created_on"),
                 });
             }
             snap.datasets.push(dataset(

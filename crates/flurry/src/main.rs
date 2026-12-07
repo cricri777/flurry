@@ -676,6 +676,7 @@ fn drain_sync(
                     Ok(snap)
                 });
                 let ok = saved.is_ok();
+                let mut clean = ok;
                 let notice = match saved {
                     Ok(snap) => {
                         status.lines.extend(summary(&status.profile, &snap));
@@ -683,6 +684,7 @@ fn drain_sync(
                         s.profile = status.profile.clone();
                         *graph = store.graph().map_err(std::io::Error::other)?;
                         let partial = snap.datasets.iter().any(|d| d.error.is_some());
+                        clean = !partial;
                         format!(
                             "Sync {} done{}",
                             status.profile,
@@ -700,7 +702,8 @@ fn drain_sync(
                     }
                 };
                 status.finish(ok);
-                if !status.shown {
+                // A clean sync closes its window; a failed or partial one stays open to be read.
+                if !status.shown || clean {
                     s.sync_status = None;
                     s.notice = Some(notice);
                 }
@@ -800,6 +803,8 @@ async fn run_tui(
     let mut running: Option<RunningSync> = None;
     // Cancelled syncs that may still be telling Snowflake to stop.
     let mut stopping = Vec::new();
+    // An event read ahead while dropping key repeats.
+    let mut queued: Option<Event> = None;
     while !s.quit {
         if let Some(sync) = &running {
             let (_, done) = drain_sync(&sync.rx, &mut s, store, graph)?;
@@ -851,11 +856,15 @@ async fn run_tui(
             terminal::Clear(terminal::ClearType::FromCursorDown)
         )?;
         stdout().flush()?;
-        if running.is_some() && !event::poll(Duration::from_millis(100))? {
+        if queued.is_none() && running.is_some() && !event::poll(Duration::from_millis(100))? {
             s.tick = s.tick.wrapping_add(1);
             continue;
         }
-        let Event::Key(k) = event::read()? else {
+        let ev = match queued.take() {
+            Some(ev) => ev,
+            None => event::read()?,
+        };
+        let Event::Key(k) = ev else {
             continue;
         };
         let key = match k.code {
@@ -877,6 +886,18 @@ async fn run_tui(
             KeyCode::Backspace => Key::Backspace,
             _ => continue,
         };
+        // Held-key repeats queue up while a frame renders; drop them so the cursor stops with the key.
+        if matches!(key, Key::Up | Key::Down | Key::Char('j' | 'k')) {
+            while event::poll(Duration::ZERO)? {
+                match event::read()? {
+                    Event::Key(next) if next.code == k.code && next.modifiers == k.modifiers => {}
+                    other => {
+                        queued = Some(other);
+                        break;
+                    }
+                }
+            }
+        }
         let size = if s.focus == Focus::Detail {
             detail.len()
         } else {

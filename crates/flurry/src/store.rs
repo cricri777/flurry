@@ -413,12 +413,18 @@ impl Store {
             .query_map(args, |r| {
                 (0..n)
                     .map(|i| {
-                        Ok(match r.get_ref(i)? {
+                        let v = match r.get_ref(i)? {
                             rusqlite::types::ValueRef::Null => String::new(),
                             rusqlite::types::ValueRef::Integer(v) => v.to_string(),
                             rusqlite::types::ValueRef::Real(v) => v.to_string(),
                             rusqlite::types::ValueRef::Text(t) => String::from_utf8_lossy(t).into(),
                             rusqlite::types::ValueRef::Blob(_) => String::new(),
+                        };
+                        // Snapshots saved before timestamps were formatted hold epoch seconds.
+                        Ok(if headers[i] == "created_on" {
+                            crate::session::format_epoch(&v)
+                        } else {
+                            v
                         })
                     })
                     .collect()

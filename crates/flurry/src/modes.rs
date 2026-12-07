@@ -132,6 +132,8 @@ pub struct State {
     /// Grant types unfolded in the role details; kept when moving between roles.
     pub expanded: Vec<String>,
     history: Vec<View>,
+    /// A first `g` was pressed; a second one jumps to the top.
+    pending_g: bool,
     pub quit: bool,
 }
 
@@ -159,6 +161,7 @@ impl State {
             tick: 0,
             expanded: Vec::new(),
             history: Vec::new(),
+            pending_g: false,
             quit: false,
         }
     }
@@ -299,6 +302,7 @@ pub enum Key {
 pub fn handle_key(mut s: State, key: Key, size: usize, page: usize, line: Option<&Line>) -> State {
     let last = size.saturating_sub(1);
     let i = s.tab.index();
+    let pending_g = std::mem::take(&mut s.pending_g);
     let next = Tab::ALL[(i + 1) % 3];
     let prev = Tab::ALL[(i + 2) % 3];
     s.notice = None;
@@ -334,6 +338,9 @@ pub fn handle_key(mut s: State, key: Key, size: usize, page: usize, line: Option
     if let Some(picker) = s.picker.as_mut() {
         let last = picker.profiles.len().saturating_sub(1);
         match key {
+            Key::Char('g') if pending_g => picker.cursor = 0,
+            Key::Char('g') => s.pending_g = true,
+            Key::Char('G') => picker.cursor = last,
             Key::Char('j') | Key::Down => picker.cursor = (picker.cursor + 1).min(last),
             Key::Char('k') | Key::Up => picker.cursor = picker.cursor.saturating_sub(1),
             Key::HalfDown | Key::HalfUp | Key::PageDown | Key::PageUp => {
@@ -359,6 +366,8 @@ pub fn handle_key(mut s: State, key: Key, size: usize, page: usize, line: Option
         (Mode::Normal, Key::HalfDown | Key::HalfUp | Key::PageDown | Key::PageUp) => {
             move_to(&mut s, |n| jump(key, n, page, last))
         }
+        (Mode::Normal, Key::Char('g')) if pending_g => move_to(&mut s, |_| 0),
+        (Mode::Normal, Key::Char('g')) => s.pending_g = true,
         (Mode::Normal, Key::Char('G')) => move_to(&mut s, |_| last),
         (Mode::Normal, Key::Char(c @ ('n' | 'N'))) => s.next_match(c == 'n', size),
         (Mode::Normal, Key::Char('q')) => s.quit = true,
@@ -495,6 +504,45 @@ mod tests {
     fn press_long(s: State, keys: &[Key], size: usize, page: usize) -> State {
         keys.iter()
             .fold(s, |s, k| handle_key(s, *k, size, page, None))
+    }
+
+    #[test]
+    fn gg_jumps_to_the_top_of_the_list_and_of_the_details() {
+        let s = press_long(
+            start(),
+            &[Key::Char('G'), Key::Char('g'), Key::Char('g')],
+            20,
+            10,
+        );
+        assert_eq!(s.cursor(), 0);
+        let mut s = press_long(start(), &[Key::Right], 20, 10);
+        s = press_long(s, &[Key::Char('G'), Key::Char('g'), Key::Char('g')], 20, 10);
+        assert_eq!(s.scroll, 0);
+        // A single g, or g split by another key, stays put.
+        let s = press_long(
+            start(),
+            &[
+                Key::Char('G'),
+                Key::Char('g'),
+                Key::Char('k'),
+                Key::Char('g'),
+            ],
+            20,
+            10,
+        );
+        assert_eq!(s.cursor(), 18);
+    }
+
+    #[test]
+    fn gg_jumps_to_the_top_of_the_profile_picker() {
+        let mut s = start();
+        s.picker = Some(Picker {
+            profiles: vec!["a".into(), "b".into(), "c".into()],
+            cursor: 2,
+            view: true,
+        });
+        let s = press(s, &[Key::Char('g'), Key::Char('g')]);
+        assert_eq!(s.picker.unwrap().cursor, 0);
     }
 
     #[test]
