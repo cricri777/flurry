@@ -39,6 +39,8 @@ pub struct Link {
 pub struct Picker {
     pub profiles: Vec<String>,
     pub cursor: usize,
+    /// Chooses the synced profile to show instead of the connection to sync.
+    pub view: bool,
 }
 
 #[derive(Clone, PartialEq, Debug)]
@@ -120,6 +122,10 @@ pub struct State {
     pub notice: Option<String>,
     pub picker: Option<Picker>,
     pub sync: Option<String>,
+    /// Synced profile the caller should show next.
+    pub view: Option<String>,
+    /// Name of the profile being shown, for the list title.
+    pub profile: String,
     pub sync_status: Option<SyncStatus>,
     /// Animation frame counter, advanced by the event loop while a sync runs.
     pub tick: usize,
@@ -146,6 +152,8 @@ impl State {
             goto: None,
             notice: None,
             picker: None,
+            view: None,
+            profile: String::new(),
             sync: None,
             sync_status: None,
             tick: 0,
@@ -332,7 +340,12 @@ pub fn handle_key(mut s: State, key: Key, size: usize, page: usize, line: Option
                 picker.cursor = jump(key, picker.cursor, page, last)
             }
             Key::Enter => {
-                s.sync = picker.profiles.get(picker.cursor).cloned();
+                let chosen = picker.profiles.get(picker.cursor).cloned();
+                if picker.view {
+                    s.view = chosen;
+                } else {
+                    s.sync = chosen;
+                }
                 s.picker = None;
             }
             Key::Esc | Key::Char('q') => s.picker = None,
@@ -737,6 +750,7 @@ mod tests {
         s.picker = Some(Picker {
             profiles: vec!["dev".into(), "prod".into()],
             cursor,
+            view: false,
         });
         s
     }
@@ -748,6 +762,17 @@ mod tests {
             &[Key::Char('k'), Key::Char('j'), Key::Down, Key::Enter],
         );
         assert_eq!((s.sync.as_deref(), s.picker), (Some("prod"), None));
+    }
+
+    #[test]
+    fn view_picker_chooses_the_profile_to_show_without_syncing() {
+        let mut s = with_picker(0);
+        s.picker.as_mut().unwrap().view = true;
+        let s = press(s, &[Key::Char('j'), Key::Enter]);
+        assert_eq!(
+            (s.view.as_deref(), s.sync, s.picker),
+            (Some("prod"), None, None)
+        );
     }
 
     fn syncing(shown: bool) -> State {

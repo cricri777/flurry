@@ -38,46 +38,36 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Cmd {
-    /// Collect a metadata snapshot from Snowflake into the local database.
+    /// Collect the metadata of a Snowflake profile, replacing what was stored for it.
     Sync(Profile),
-    /// Re-read one user, role or warehouse (or all of them with --all) into the latest snapshot.
+    /// Re-read one user, role or warehouse (or all of them with --all) into the profile's data.
     Refresh {
         #[arg(value_enum, requires = "name")]
         kind: Option<Kind>,
         /// Exact name of the entity.
         #[arg(requires = "kind")]
         name: Option<String>,
-        /// Refresh every user, role and warehouse of the latest snapshot.
+        /// Refresh every user, role and warehouse stored for the profile.
         #[arg(long, conflicts_with = "kind", required_unless_present = "kind")]
         all: bool,
         #[command(flatten)]
         profile: Profile,
     },
-    /// Show the latest snapshot and the freshness of each dataset.
-    Status,
-    /// List the local snapshots, newest first.
-    Snapshots {
+    /// Show a synced profile and the freshness of each dataset.
+    Status(Profile),
+    /// List the synced profiles.
+    Profiles {
         #[arg(short, long, value_enum, default_value = "table")]
         format: Format,
     },
-    /// Delete local snapshots by id, or all of them with --all.
+    /// Delete the local data of the given profiles, or of all of them with --all.
     Delete {
-        /// Snapshot ids to delete (see `flurry snapshots`).
+        /// Profile names to delete (see `flurry profiles`).
         #[arg(required_unless_present = "all")]
-        ids: Vec<i64>,
-        /// Delete every snapshot.
-        #[arg(long, conflicts_with = "ids")]
+        profiles: Vec<String>,
+        /// Delete every profile's data.
+        #[arg(long, conflicts_with = "profiles")]
         all: bool,
-    },
-    /// Compare two local snapshots; defaults to the latest and the previous one of the same account and role.
-    Diff {
-        /// Older snapshot id (see `flurry snapshots`).
-        #[arg(requires = "to")]
-        from: Option<i64>,
-        /// Newer snapshot id.
-        to: Option<i64>,
-        #[arg(short, long, value_enum, default_value = "table")]
-        format: Format,
     },
     /// Check the Snowflake connection.
     Connection {
@@ -88,22 +78,24 @@ enum Cmd {
     Access {
         user: String,
         warehouse: String,
-        #[arg(short, long, default_value = "USAGE")]
+        #[arg(long, default_value = "USAGE")]
         privilege: String,
         #[arg(short, long, value_enum, default_value = "table")]
         format: Format,
+        #[command(flatten)]
+        profile: Profile,
     },
-    /// Local users from the latest snapshot.
+    /// Local users of a synced profile.
     Users {
         #[command(subcommand)]
         action: ListCmd,
     },
-    /// Local roles from the latest snapshot.
+    /// Local roles of a synced profile.
     Roles {
         #[command(subcommand)]
         action: RolesCmd,
     },
-    /// Local warehouses from the latest snapshot.
+    /// Local warehouses of a synced profile.
     Warehouses {
         #[command(subcommand)]
         action: ListCmd,
@@ -117,13 +109,13 @@ enum ConnectionCmd {
 
 #[derive(Subcommand)]
 enum ListCmd {
-    /// List entities from the latest local snapshot.
+    /// List entities of a synced profile.
     List(ListArgs),
 }
 
 #[derive(Subcommand)]
 enum RolesCmd {
-    /// List roles from the latest local snapshot.
+    /// List roles of a synced profile.
     List(ListArgs),
     /// List the roles a role inherits, directly or transitively.
     Inherits {
@@ -134,14 +126,23 @@ enum RolesCmd {
         inverse: bool,
         #[arg(short, long, value_enum, default_value = "table")]
         format: Format,
+        #[command(flatten)]
+        profile: Profile,
     },
 }
 
 #[derive(Args)]
 struct Profile {
-    /// Connection name from the Snowflake config.
+    /// Connection name from the Snowflake config; offline commands default to the profile synced last.
     #[arg(short, long)]
     profile: Option<String>,
+}
+
+// Opens the store on the given synced profile, or on the one synced last.
+fn open(p: &Profile) -> Result<Store, String> {
+    let mut store = Store::open()?;
+    store.view(p.profile.clone());
+    Ok(store)
 }
 
 #[derive(Args)]
@@ -151,6 +152,8 @@ struct ListArgs {
     search: String,
     #[arg(short, long, value_enum, default_value = "table")]
     format: Format,
+    #[command(flatten)]
+    profile: Profile,
 }
 
 #[derive(Clone, Copy, ValueEnum)]
@@ -252,9 +255,12 @@ async fn collect_snapshot(
     collect::collect(&session, log).await
 }
 
-fn summary(id: i64, snap: &collect::Snapshot) -> Vec<String> {
+// Name a sync without `-p` is stored under.
+const DEFAULT_PROFILE: &str = "default";
+
+fn summary(profile: &str, snap: &collect::Snapshot) -> Vec<String> {
     let mut lines = vec![format!(
-        "Snapshot {id} saved (account {}, role {})",
+        "Profile {profile} synced (account {}, role {})",
         snap.fingerprint, snap.active_role
     )];
     for d in &snap.datasets {
@@ -269,13 +275,14 @@ fn summary(id: i64, snap: &collect::Snapshot) -> Vec<String> {
 async fn sync(p: &Profile) -> Result<(), String> {
     let profile = p.profile.as_deref();
     let snap = collect_snapshot(profile, &|line| eprintln!("{line}"), true).await?;
-    let id = Store::open()?.save(profile.unwrap_or("default"), &snap)?;
-    for line in summary(id, &snap) {
+    let name = profile.unwrap_or(DEFAULT_PROFILE);
+    Store::open()?.save(name, &snap)?;
+    for line in summary(name, &snap) {
         println!("{line}");
     }
     if snap.datasets.iter().any(|d| d.error.is_some()) {
         return Err(
-            "snapshot saved, but some datasets failed; their data is unknown, not empty.".into(),
+            "profile synced, but some datasets failed; their data is unknown, not empty.".into(),
         );
     }
     Ok(())
@@ -283,9 +290,9 @@ async fn sync(p: &Profile) -> Result<(), String> {
 
 async fn refresh(kind: Option<Kind>, name: Option<String>, p: &Profile) -> Result<(), String> {
     let mut store = Store::open()?;
-    let latest = store
-        .latest()?
-        .ok_or("No snapshot yet. Run `flurry sync` first.")?;
+    let profile = p.profile.as_deref().unwrap_or(DEFAULT_PROFILE);
+    store.view(Some(profile.to_string()));
+    let latest = store.latest()?.ok_or(store::NOT_SYNCED)?;
     let all = kind.is_none();
     let targets: Vec<(Entity, String)> = match (kind, name) {
         (Some(k), Some(n)) => vec![(entity_of(k), n)],
@@ -301,7 +308,7 @@ async fn refresh(kind: Option<Kind>, name: Option<String>, p: &Profile) -> Resul
     };
     let session = connect(p.profile.as_deref()).await?;
     let identity = session.query(collect::IDENTITY_SQL).await?;
-    collect::ensure_same_account(&latest.rows[0][5], &collect::fingerprint(&identity))?;
+    collect::ensure_same_account(&latest.rows[0][4], &collect::fingerprint(&identity))?;
     let (mut totals, mut skipped): (Vec<collect::Dataset>, usize) = (Vec::new(), 0);
     for (entity, name) in &targets {
         let mut snap = match collect::refresh(&session, *entity, name).await {
@@ -329,8 +336,8 @@ async fn refresh(kind: Option<Kind>, name: Option<String>, p: &Profile) -> Resul
                 }
             }
         }
-        let id = store.refresh(*entity, name, &snap)?;
-        println!("Refreshed {name} in snapshot {id}");
+        store.refresh(*entity, name, &snap)?;
+        println!("Refreshed {name} in profile {profile}");
         for d in &snap.datasets {
             println!("  {:<30} {}", d.name, d.rows);
         }
@@ -364,58 +371,33 @@ fn entity_of(kind: Kind) -> Entity {
     }
 }
 
-fn status() -> Result<(), String> {
-    let store = Store::open()?;
+fn status(p: &Profile) -> Result<(), String> {
+    let store = open(p)?;
     let Some(latest) = store.latest()? else {
-        println!("No snapshot yet. Run `flurry sync`.");
+        println!("{}", store::NOT_SYNCED);
         return Ok(());
     };
     let r = &latest.rows[0];
     println!(
-        "Snapshot {} of profile '{}' (account {}, role {}) taken {} UTC",
-        r[0], r[1], r[2], r[3], r[4]
+        "Profile '{}' (account {}, role {}) synced {} UTC",
+        r[0], r[1], r[2], r[3]
     );
-    if !r[5].is_empty() {
-        println!("Account {}", r[5]);
+    if !r[4].is_empty() {
+        println!("Account {}", r[4]);
     }
     println!();
     print_table(&store.datasets()?, Format::Table);
     Ok(())
 }
 
-fn snapshots(format: Format) -> Result<(), String> {
-    print_table(&Store::open()?.snapshots()?, format);
+fn profiles(format: Format) -> Result<(), String> {
+    print_table(&Store::open()?.profiles()?, format);
     Ok(())
 }
 
-fn delete(ids: &[i64], all: bool) -> Result<(), String> {
-    let count = Store::open()?.delete_snapshots((!all).then_some(ids))?;
-    println!("Deleted {count} snapshot(s).");
-    Ok(())
-}
-
-fn diff(ids: Option<(i64, i64)>, format: Format) -> Result<(), String> {
-    let store = Store::open()?;
-    let (from, to) = match ids {
-        Some(ids) => ids,
-        None => store.last_two()?.ok_or(
-            "Need two snapshots of the same account and active role to compare. Run `flurry sync` again, or pass two ids.",
-        )?,
-    };
-    let (table, incomplete) = store.diff(from, to)?;
-    if let Some(m) = store.scope_mismatch(from, to)? {
-        eprintln!(
-            "WARNING: snapshots {from} and {to} differ ({m}), so the changes include what each login could see."
-        );
-    }
-    if !incomplete.is_empty() {
-        eprintln!(
-            "UNKNOWN / INCOMPLETE: {} failed to collect in snapshot {from} or {to}, so its changes may be wrong.",
-            incomplete.join(", ")
-        );
-    }
-    eprintln!("Changes from snapshot {from} to snapshot {to}:");
-    print_table(&table, format);
+fn delete(profiles: &[String], all: bool) -> Result<(), String> {
+    let count = Store::open()?.delete((!all).then_some(profiles))?;
+    println!("Deleted {count} profile(s).");
     Ok(())
 }
 
@@ -464,15 +446,21 @@ fn access_table(verdict: &str, paths: &[flurry_graph::AccessPath], note: Option<
     Table { headers, rows }
 }
 
-fn access(user: &str, warehouse: &str, privilege: &str, format: Format) -> Result<(), String> {
+fn access(
+    user: &str,
+    warehouse: &str,
+    privilege: &str,
+    format: Format,
+    p: &Profile,
+) -> Result<(), String> {
     let (user, warehouse) = (&ident(user), &ident(warehouse));
-    let store = Store::open()?;
+    let store = open(p)?;
     for (entity, name, label) in [
         (Entity::Users, user, "user"),
         (Entity::Warehouses, warehouse, "warehouse"),
     ] {
         if !store.has(entity, name)? {
-            return Err(format!("{label} '{name}' is not in the latest snapshot"));
+            return Err(format!("{label} '{name}' is not in the synced data"));
         }
     }
     let result = store.graph()?.access(user, warehouse, privilege);
@@ -519,11 +507,11 @@ fn access(user: &str, warehouse: &str, privilege: &str, format: Format) -> Resul
     Ok(())
 }
 
-fn inherits(role: &str, inverse: bool, format: Format) -> Result<(), String> {
+fn inherits(role: &str, inverse: bool, format: Format, p: &Profile) -> Result<(), String> {
     let role = ident(role);
-    let store = Store::open()?;
+    let store = open(p)?;
     if !store.has(Entity::Roles, &role)? {
-        return Err(format!("role '{role}' is not in the latest snapshot"));
+        return Err(format!("role '{role}' is not in the synced data"));
     }
     let graph = store.graph()?;
     let roles = if inverse {
@@ -545,7 +533,7 @@ fn inherits(role: &str, inverse: bool, format: Format) -> Result<(), String> {
 }
 
 fn list(entity: Entity, a: &ListArgs) -> Result<(), String> {
-    print_table(&Store::open()?.list(entity, &a.search)?, a.format);
+    print_table(&open(&a.profile)?.list(entity, &a.search)?, a.format);
     Ok(())
 }
 
@@ -568,8 +556,9 @@ async fn tui(flag: Option<ui::ThemeName>) -> Result<(), String> {
     let mut store = Store::open()?;
     let mut graph = store.graph()?;
     let mut s = State::new(Tab::Roles);
-    if store.latest()?.is_none() {
-        s.notice = Some("No snapshot yet: press R to sync".into());
+    match store.latest()? {
+        Some(latest) => s.profile = latest.rows[0][0].clone(),
+        None => s.notice = Some("Nothing synced yet: press R to sync".into()),
     }
     let theme = ui::Theme::new(theme);
     enter_terminal().map_err(|e| e.to_string())?;
@@ -663,17 +652,19 @@ fn drain_sync(
             SyncMsg::Line(line) => status.log(line),
             SyncMsg::Done(result) => {
                 let saved = result.and_then(|snap| {
-                    let id = store.save(&status.profile, &snap)?;
-                    Ok((id, snap))
+                    store.save(&status.profile, &snap)?;
+                    Ok(snap)
                 });
                 let ok = saved.is_ok();
                 let notice = match saved {
-                    Ok((id, snap)) => {
-                        status.lines.extend(summary(id, &snap));
+                    Ok(snap) => {
+                        status.lines.extend(summary(&status.profile, &snap));
+                        store.view(Some(status.profile.clone()));
+                        s.profile = status.profile.clone();
                         *graph = store.graph().map_err(std::io::Error::other)?;
                         let partial = snap.datasets.iter().any(|d| d.error.is_some());
                         format!(
-                            "Sync {} done: snapshot {id} saved{}",
+                            "Sync {} done{}",
                             status.profile,
                             if partial {
                                 " (some datasets failed)"
@@ -711,13 +702,35 @@ fn open_picker(s: &mut State) {
     s.notice = None;
     match config::profiles() {
         Ok((profiles, cursor)) if !profiles.is_empty() => {
-            s.picker = Some(Picker { profiles, cursor })
+            s.picker = Some(Picker {
+                profiles,
+                cursor,
+                view: false,
+            })
         }
         Ok(_) => {
             s.notice = Some("No Snowflake connections found; see docs/getting-started.md".into())
         }
         Err(e) => s.notice = Some(e.lines().next().unwrap_or_default().to_string()),
     }
+}
+
+// Opens the picker over the synced profiles, on the one being shown.
+fn open_view_picker(s: &mut State, store: &Store) -> Result<(), String> {
+    let rows = store.profiles()?.rows;
+    let profiles: Vec<String> = rows.into_iter().map(|mut r| r.swap_remove(0)).collect();
+    if profiles.is_empty() {
+        s.notice = Some("Nothing synced yet: press R to sync".into());
+        return Ok(());
+    }
+    let cursor = profiles.iter().position(|p| *p == s.profile).unwrap_or(0);
+    s.notice = None;
+    s.picker = Some(Picker {
+        profiles,
+        cursor,
+        view: true,
+    });
+    Ok(())
 }
 
 // The value of the selected row: the list name, or the detail line's linked name, grant type, field value or granted object.
@@ -856,6 +869,14 @@ async fn run_tui(
         if s.mode == Mode::Normal
             && s.picker.is_none()
             && !s.sync_status.as_ref().is_some_and(|st| st.shown)
+            && matches!(key, Key::Char('P'))
+        {
+            open_view_picker(&mut s, store).map_err(std::io::Error::other)?;
+            continue;
+        }
+        if s.mode == Mode::Normal
+            && s.picker.is_none()
+            && !s.sync_status.as_ref().is_some_and(|st| st.shown)
             && matches!(key, Key::Char('y'))
         {
             s.notice = Some(match yank_text(&s, &items, &lines) {
@@ -875,6 +896,14 @@ async fn run_tui(
         {
             drop(cancel);
             stopping.push(task);
+        }
+        if let Some(profile) = s.view.take() {
+            store.view(Some(profile.clone()));
+            *graph = store.graph().map_err(std::io::Error::other)?;
+            let tab = s.tab;
+            s = State::new(tab);
+            s.notice = Some(format!("Showing profile {profile}"));
+            s.profile = profile;
         }
         if let Some(profile) = s.sync.take() {
             s.sync_status = Some(SyncStatus::new(profile.clone()));
@@ -904,10 +933,9 @@ async fn main() {
             profile,
             ..
         }) => refresh(kind, name, &profile).await,
-        Some(Cmd::Status) => status(),
-        Some(Cmd::Snapshots { format }) => snapshots(format),
-        Some(Cmd::Delete { ids, all }) => delete(&ids, all),
-        Some(Cmd::Diff { from, to, format }) => diff(from.zip(to), format),
+        Some(Cmd::Status(p)) => status(&p),
+        Some(Cmd::Profiles { format }) => profiles(format),
+        Some(Cmd::Delete { profiles, all }) => delete(&profiles, all),
         Some(Cmd::Connection {
             action: ConnectionCmd::Test(p),
         }) => connection_test(&p).await,
@@ -916,7 +944,8 @@ async fn main() {
             warehouse,
             privilege,
             format,
-        }) => access(&user, &warehouse, &privilege, format),
+            profile,
+        }) => access(&user, &warehouse, &privilege, format, &profile),
         Some(Cmd::Users {
             action: ListCmd::List(a),
         }) => list(Entity::Users, &a),
@@ -929,8 +958,9 @@ async fn main() {
                     role,
                     inverse,
                     format,
+                    profile,
                 },
-        }) => inherits(&role, inverse, format),
+        }) => inherits(&role, inverse, format, &profile),
         Some(Cmd::Warehouses {
             action: ListCmd::List(a),
         }) => list(Entity::Warehouses, &a),

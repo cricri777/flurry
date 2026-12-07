@@ -49,7 +49,10 @@ const SNAPSHOT_TABLES: [&str; 8] = [
     "role_grants",
 ];
 
-pub struct Store(Connection);
+/// The database and the profile whose data is shown; `None` shows the profile synced last.
+pub struct Store(Connection, Option<String>);
+
+pub const NOT_SYNCED: &str = "Nothing synced yet. Run `flurry sync` first.";
 
 /// A table of strings: column headers and rows.
 pub struct Table {
@@ -85,6 +88,35 @@ fn migrate(conn: &Connection) -> Result<(), String> {
         conn.execute("ALTER TABLE datasets ADD COLUMN error TEXT", [])
             .map_err(e)?;
     }
+    // Databases written before profiles kept a single sync hold older snapshots.
+    let keep = "(SELECT MAX(id) FROM snapshots GROUP BY profile)";
+    for table in SNAPSHOT_TABLES {
+        conn.execute(
+            &format!("DELETE FROM {table} WHERE snapshot_id NOT IN {keep}"),
+            [],
+        )
+        .map_err(e)?;
+    }
+    conn.execute(&format!("DELETE FROM snapshots WHERE id NOT IN {keep}"), [])
+        .map_err(e)?;
+    Ok(())
+}
+
+// Deletes everything stored for the given profiles.
+fn delete_profiles(tx: &rusqlite::Transaction, profiles: &[String]) -> Result<(), String> {
+    for profile in profiles {
+        for table in SNAPSHOT_TABLES {
+            tx.execute(
+                &format!(
+                    "DELETE FROM {table} WHERE snapshot_id IN (SELECT id FROM snapshots WHERE profile = ?)"
+                ),
+                params![profile],
+            )
+            .map_err(e)?;
+        }
+        tx.execute("DELETE FROM snapshots WHERE profile = ?", params![profile])
+            .map_err(e)?;
+    }
     Ok(())
 }
 
@@ -92,7 +124,7 @@ fn ts(col: &str) -> String {
     format!("datetime({col}, 'unixepoch')")
 }
 
-// Inserts every row of a snapshot under the given snapshot id.
+// Inserts every row of a collected snapshot under the given row id.
 fn insert_rows(tx: &rusqlite::Transaction, id: i64, s: &Snapshot) -> Result<(), String> {
     for d in &s.datasets {
         tx.execute(
@@ -195,19 +227,41 @@ impl Store {
         config::restrict(&path, 0o600);
         conn.execute_batch(SCHEMA).map_err(e)?;
         migrate(&conn)?;
-        Ok(Self(conn))
+        Ok(Self(conn, None))
     }
 
     #[cfg(test)]
     pub fn in_memory() -> Self {
         let conn = Connection::open_in_memory().unwrap();
         conn.execute_batch(SCHEMA).unwrap();
-        Self(conn)
+        Self(conn, None)
     }
 
-    /// Writes a snapshot in one transaction, so a failure keeps the previous snapshot intact.
-    pub fn save(&mut self, profile: &str, s: &Snapshot) -> Result<i64, String> {
+    /// Shows the data of this profile from now on, or of the profile synced last with `None`.
+    pub fn view(&mut self, profile: Option<String>) {
+        self.1 = profile;
+    }
+
+    // Row id of the shown profile's data.
+    fn current(&self) -> Result<Option<i64>, String> {
+        self.0
+            .query_row(
+                "SELECT MAX(id) FROM snapshots WHERE ?1 IS NULL OR profile = ?1",
+                params![self.1],
+                |r| r.get(0),
+            )
+            .map_err(e)
+    }
+
+    // SQL condition selecting the rows of the shown profile.
+    fn scope(&self) -> Result<String, String> {
+        Ok(format!("snapshot_id = {}", self.current()?.unwrap_or(-1)))
+    }
+
+    /// Replaces everything stored for the profile in one transaction, so a failure keeps the previous data intact.
+    pub fn save(&mut self, profile: &str, s: &Snapshot) -> Result<(), String> {
         let tx = self.0.transaction().map_err(e)?;
+        delete_profiles(&tx, &[profile.to_string()])?;
         tx.execute(
             "INSERT INTO snapshots (profile, account, active_role, created_at, fingerprint) VALUES (?, ?, ?, strftime('%s','now'), ?)",
             params![profile, s.account, s.active_role, s.fingerprint],
@@ -215,19 +269,13 @@ impl Store {
         .map_err(e)?;
         let id = tx.last_insert_rowid();
         insert_rows(&tx, id, s)?;
-        tx.commit().map_err(e)?;
-        Ok(id)
+        tx.commit().map_err(e)
     }
 
-    /// Replaces one entity and its grants in the latest snapshot with freshly collected rows.
-    pub fn refresh(&mut self, entity: Entity, name: &str, s: &Snapshot) -> Result<i64, String> {
+    /// Replaces one entity and its grants in the shown profile with freshly collected rows.
+    pub fn refresh(&mut self, entity: Entity, name: &str, s: &Snapshot) -> Result<(), String> {
+        let id = self.current()?.ok_or(NOT_SYNCED)?;
         let tx = self.0.transaction().map_err(e)?;
-        let id: i64 = tx
-            .query_row("SELECT MAX(id) FROM snapshots", [], |r| {
-                r.get::<_, Option<i64>>(0)
-            })
-            .map_err(e)?
-            .ok_or("No snapshot yet. Run `flurry sync` first.")?;
         let deletes: &[&str] = match entity {
             Entity::Users => &[
                 "DELETE FROM users WHERE snapshot_id = ?1 AND name = ?2",
@@ -256,53 +304,39 @@ impl Store {
             .map_err(e)?;
         }
         insert_rows(&tx, id, s)?;
-        tx.commit().map_err(e)?;
-        Ok(id)
+        tx.commit().map_err(e)
     }
 
-    /// Deletes the given snapshots (all when `None`) in one transaction, failing on an unknown id.
-    pub fn delete_snapshots(&mut self, ids: Option<&[i64]>) -> Result<usize, String> {
-        let tx = self.0.transaction().map_err(e)?;
-        let existing: Vec<i64> = tx
-            .prepare("SELECT id FROM snapshots")
-            .map_err(e)?
-            .query_map([], |r| r.get(0))
-            .map_err(e)?
-            .collect::<Result<_, _>>()
-            .map_err(e)?;
-        let doomed: Vec<i64> = match ids {
+    /// Deletes the data of the given profiles (all when `None`) in one transaction, failing on an unknown profile.
+    pub fn delete(&mut self, profiles: Option<&[String]>) -> Result<usize, String> {
+        let existing: Vec<String> = self
+            .profiles()?
+            .rows
+            .into_iter()
+            .map(|mut r| r.swap_remove(0))
+            .collect();
+        let doomed = match profiles {
             None => existing,
-            Some(ids) => {
-                if let Some(missing) = ids.iter().find(|id| !existing.contains(id)) {
-                    return Err(format!("No snapshot with id {missing}."));
+            Some(profiles) => {
+                if let Some(missing) = profiles.iter().find(|p| !existing.contains(p)) {
+                    return Err(format!("No data for profile '{missing}'."));
                 }
-                let mut unique = ids.to_vec();
+                let mut unique = profiles.to_vec();
                 unique.sort_unstable();
                 unique.dedup();
                 unique
             }
         };
-        for id in &doomed {
-            for table in SNAPSHOT_TABLES {
-                tx.execute(
-                    &format!("DELETE FROM {table} WHERE snapshot_id = ?"),
-                    params![id],
-                )
-                .map_err(e)?;
-            }
-            tx.execute("DELETE FROM snapshots WHERE id = ?", params![id])
-                .map_err(e)?;
-        }
+        let tx = self.0.transaction().map_err(e)?;
+        delete_profiles(&tx, &doomed)?;
         tx.commit().map_err(e)?;
         Ok(doomed.len())
     }
 
-    /// Replaces one dataset row of the latest snapshot.
+    /// Replaces one dataset row of the shown profile.
     pub fn record(&mut self, d: crate::collect::Dataset) -> Result<(), String> {
+        let id = self.current()?.ok_or(NOT_SYNCED)?;
         let tx = self.0.transaction().map_err(e)?;
-        let id: i64 = tx
-            .query_row("SELECT MAX(id) FROM snapshots", [], |r| r.get(0))
-            .map_err(e)?;
         tx.execute(
             "DELETE FROM datasets WHERE snapshot_id = ? AND name = ?",
             params![id, d.name],
@@ -340,7 +374,7 @@ impl Store {
         Ok(Table { headers, rows })
     }
 
-    /// Lists an entity from the latest snapshot, filtered by a case-insensitive name search.
+    /// Lists an entity of the shown profile, filtered by a case-insensitive name search.
     pub fn list(&self, entity: Entity, search: &str) -> Result<Table, String> {
         let (cols, table, name_col) = match entity {
             Entity::Users => (
@@ -351,8 +385,9 @@ impl Store {
             Entity::Roles => ("name, owner, created_on, comment", "roles", "name"),
             Entity::Warehouses => ("name, type, size, owner, created_on", "warehouses", "name"),
         };
+        let scope = self.scope()?;
         let sql = format!(
-            "SELECT {cols} FROM {table} WHERE snapshot_id = (SELECT MAX(id) FROM snapshots) AND {name_col} LIKE ? ESCAPE '\\' ORDER BY {name_col}"
+            "SELECT {cols} FROM {table} WHERE {scope} AND {name_col} LIKE ? ESCAPE '\\' ORDER BY {name_col}"
         );
         let pattern = search
             .replace('\\', "\\\\")
@@ -361,9 +396,9 @@ impl Store {
         self.table(&sql, &[&format!("%{pattern}%")])
     }
 
-    /// Directly related names of one entity in the latest snapshot, as (label, values) sections.
+    /// Directly related names of one entity in the shown profile, as (label, values) sections.
     pub fn related(&self, entity: Entity, name: &str) -> Result<Vec<Related>, String> {
-        let latest = "snapshot_id = (SELECT MAX(id) FROM snapshots)";
+        let latest = self.scope()?;
         let queries: &[(&str, Entity, &str)] = match entity {
             Entity::Users => &[(
                 "roles",
@@ -406,9 +441,9 @@ impl Store {
             .collect()
     }
 
-    /// Grants of a role in the latest snapshot as (granted_on, privilege, name) rows, or `None` when they were not collected.
+    /// Grants of a role in the shown profile as (granted_on, privilege, name) rows, or `None` when they were not collected.
     pub fn grants(&self, role: &str) -> Result<Option<Vec<Vec<String>>>, String> {
-        let latest = "snapshot_id = (SELECT MAX(id) FROM snapshots)";
+        let latest = self.scope()?;
         let collected = self.table(
             &format!(
                 "SELECT 1 FROM datasets WHERE {latest} AND name = 'role_grants' AND error IS NULL"
@@ -424,9 +459,9 @@ impl Store {
         Ok(Some(self.table(&sql, &[&role])?.rows))
     }
 
-    /// Builds the RBAC graph of the latest snapshot, flagging failed datasets as incomplete.
+    /// Builds the RBAC graph of the shown profile, flagging failed datasets as incomplete.
     pub fn graph(&self) -> Result<flurry_graph::Graph, String> {
-        let latest = "snapshot_id = (SELECT MAX(id) FROM snapshots)";
+        let latest = self.scope()?;
         let mut g = flurry_graph::Graph::default();
         for r in self
             .table(
@@ -459,109 +494,35 @@ impl Store {
         Ok(g)
     }
 
-    /// True when the latest snapshot has an entity with exactly this name.
+    /// True when the shown profile has an entity with exactly this name.
     pub fn has(&self, entity: Entity, name: &str) -> Result<bool, String> {
         Ok(self.list(entity, name)?.rows.iter().any(|r| r[0] == name))
     }
 
-    /// Latest snapshot header line, or None when nothing was synced yet.
+    /// Header line of the shown profile, or None when it was never synced.
     pub fn latest(&self) -> Result<Option<Table>, String> {
         let sql = format!(
-            "SELECT id, profile, account, active_role, {} AS taken_at_utc, COALESCE(fingerprint, '') AS fingerprint FROM snapshots ORDER BY id DESC LIMIT 1",
+            "SELECT profile, account, active_role, {} AS synced_at_utc, COALESCE(fingerprint, '') AS fingerprint FROM snapshots WHERE id = ?",
             ts("created_at")
         );
-        let t = self.table(&sql, &[])?;
+        let t = self.table(&sql, &[&self.current()?])?;
         Ok((!t.rows.is_empty()).then_some(t))
     }
 
-    /// Every snapshot, newest first, with the number of datasets that failed to collect.
-    pub fn snapshots(&self) -> Result<Table, String> {
+    /// Every synced profile by name, with the number of datasets that failed to collect.
+    pub fn profiles(&self) -> Result<Table, String> {
         let sql = format!(
-            "SELECT id, profile, account, active_role, {} AS taken_at_utc, (SELECT COUNT(*) FROM datasets d WHERE d.snapshot_id = s.id AND d.error IS NOT NULL) AS failed_datasets FROM snapshots s ORDER BY id DESC",
+            "SELECT profile, account, active_role, {} AS synced_at_utc, (SELECT COUNT(*) FROM datasets d WHERE d.snapshot_id = s.id AND d.error IS NOT NULL) AS failed_datasets FROM snapshots s ORDER BY profile",
             ts("created_at")
         );
         self.table(&sql, &[])
     }
 
-    /// Ids of the newest snapshot and the previous one with the same account and active role.
-    pub fn last_two(&self) -> Result<Option<(i64, i64)>, String> {
-        let t = self.table(
-            "SELECT p.id, n.id FROM snapshots n JOIN snapshots p ON p.account = n.account AND p.active_role = n.active_role AND p.id < n.id WHERE n.id = (SELECT MAX(id) FROM snapshots) ORDER BY p.id DESC LIMIT 1",
-            &[],
-        )?;
-        let id = |s: &str| s.parse::<i64>().map_err(|_| "bad snapshot id".to_string());
-        t.rows
-            .first()
-            .map(|r| Ok((id(&r[0])?, id(&r[1])?)))
-            .transpose()
-    }
-
-    /// Describes how two snapshots differ in account or active role, which makes their diff misleading.
-    pub fn scope_mismatch(&self, from: i64, to: i64) -> Result<Option<String>, String> {
-        let t = self.table(
-            "SELECT a.account, b.account, a.active_role, b.active_role FROM snapshots a, snapshots b WHERE a.id = ?1 AND b.id = ?2",
-            &[&from, &to],
-        )?;
-        let Some(r) = t.rows.first() else {
-            return Ok(None);
-        };
-        let parts: Vec<String> = [("account", 0), ("active role", 2)]
-            .into_iter()
-            .filter(|&(_, i)| r[i] != r[i + 1])
-            .map(|(label, i)| format!("{label} {} vs {}", r[i], r[i + 1]))
-            .collect();
-        Ok((!parts.is_empty()).then(|| parts.join(", ")))
-    }
-
-    /// Items added to or removed from `from` to reach `to`, plus the kinds whose dataset failed in either.
-    pub fn diff(&self, from: i64, to: i64) -> Result<(Table, Vec<String>), String> {
-        for id in [from, to] {
-            if self
-                .table("SELECT 1 FROM snapshots WHERE id = ?", &[&id])?
-                .rows
-                .is_empty()
-            {
-                return Err(format!("snapshot {id} does not exist"));
-            }
-        }
-        let kinds = [
-            ("users", "name"),
-            ("roles", "name"),
-            ("warehouses", "name"),
-            ("user_roles", "user_name || ' -> ' || role_name"),
-            ("role_edges", "parent || ' inherits ' || child"),
-            (
-                "warehouse_privileges",
-                "role_name || ' ' || privilege || ' ON ' || warehouse",
-            ),
-        ];
-        let mut rows = Vec::new();
-        let mut incomplete = Vec::new();
-        for (kind, item) in kinds {
-            for (change, a, b) in [("added", from, to), ("removed", to, from)] {
-                let sql = format!(
-                    "SELECT {item} FROM {kind} WHERE snapshot_id = ?1 EXCEPT SELECT {item} FROM {kind} WHERE snapshot_id = ?2 ORDER BY 1"
-                );
-                for r in self.table(&sql, &[&b, &a])?.rows {
-                    rows.push(vec![kind.to_string(), change.to_string(), r[0].clone()]);
-                }
-            }
-            let failed = self.table(
-                "SELECT 1 FROM datasets WHERE name = ?1 AND error IS NOT NULL AND snapshot_id IN (?2, ?3)",
-                &[&kind, &from, &to],
-            )?;
-            if !failed.rows.is_empty() {
-                incomplete.push(kind.to_string());
-            }
-        }
-        let headers = ["kind", "change", "item"].map(String::from).to_vec();
-        Ok((Table { headers, rows }, incomplete))
-    }
-
     pub fn datasets(&self) -> Result<Table, String> {
         let sql = format!(
-            "SELECT name, source, row_count, {} AS collected_at_utc, COALESCE('up to ' || latency_minutes || ' min delayed', 'current') AS freshness, COALESCE('FAILED: ' || error, 'ok') AS status FROM datasets WHERE snapshot_id = (SELECT MAX(id) FROM snapshots) ORDER BY rowid",
-            ts("collected_at")
+            "SELECT name, source, row_count, {} AS collected_at_utc, COALESCE('up to ' || latency_minutes || ' min delayed', 'current') AS freshness, COALESCE('FAILED: ' || error, 'ok') AS status FROM datasets WHERE {} ORDER BY rowid",
+            ts("collected_at"),
+            self.scope()?
         );
         self.table(&sql, &[])
     }
@@ -643,14 +604,14 @@ mod tests {
     }
 
     #[test]
-    fn no_snapshot_means_empty_lists_and_no_latest() {
+    fn nothing_synced_means_empty_lists_and_no_latest() {
         let s = Store::in_memory();
         assert!(s.latest().unwrap().is_none());
         assert!(s.list(Entity::Roles, "").unwrap().rows.is_empty());
     }
 
     #[test]
-    fn saved_snapshot_is_listed_with_null_as_empty() {
+    fn saved_data_is_listed_with_null_as_empty() {
         let mut s = Store::in_memory();
         s.save("default", &snapshot(&["ANALYST", "DATA_READ_ONLY"]))
             .unwrap();
@@ -683,73 +644,92 @@ mod tests {
     }
 
     #[test]
-    fn lists_only_show_the_latest_snapshot() {
+    fn a_sync_replaces_the_previous_data_of_its_profile_only() {
         let mut s = Store::in_memory();
-        s.save("default", &snapshot(&["OLD_ROLE"])).unwrap();
-        let second = s.save("default", &snapshot(&["NEW_ROLE"])).unwrap();
-        let roles = s.list(Entity::Roles, "").unwrap();
-        assert_eq!(roles.rows.len(), 1);
-        assert_eq!(roles.rows[0][0], "NEW_ROLE");
-        assert_eq!(s.latest().unwrap().unwrap().rows[0][0], second.to_string());
+        s.save("prod", &snapshot(&["OLD_ROLE"])).unwrap();
+        s.save("dev", &snapshot(&["DEV_ROLE"])).unwrap();
+        s.save("prod", &snapshot(&["NEW_ROLE"])).unwrap();
+        let names = |s: &Store| -> Vec<String> {
+            let rows = s.list(Entity::Roles, "").unwrap().rows;
+            rows.into_iter().map(|mut r| r.swap_remove(0)).collect()
+        };
+        assert_eq!(names(&s), ["NEW_ROLE"]);
+        assert_eq!(s.latest().unwrap().unwrap().rows[0][0], "prod");
+        s.view(Some("dev".into()));
+        assert_eq!(names(&s), ["DEV_ROLE"]);
+        assert_eq!(s.datasets().unwrap().rows.len(), 2);
+        s.view(Some("ghost".into()));
+        assert!(names(&s).is_empty() && s.latest().unwrap().is_none());
+        for table in SNAPSHOT_TABLES.iter().chain(&["snapshots"]) {
+            let n: i64 =
+                s.0.query_row(
+                    &format!(
+                        "SELECT COUNT(DISTINCT {}) FROM {table}",
+                        if *table == "snapshots" {
+                            "id"
+                        } else {
+                            "snapshot_id"
+                        }
+                    ),
+                    [],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert!(n <= 2, "{table}");
+        }
     }
 
     #[test]
-    fn snapshots_are_listed_newest_first_with_failed_dataset_count() {
+    fn profiles_are_listed_by_name_with_failed_dataset_count() {
         let mut s = Store::in_memory();
-        assert!(s.snapshots().unwrap().rows.is_empty());
-        s.save("default", &snapshot(&["ANALYST"])).unwrap();
+        assert!(s.profiles().unwrap().rows.is_empty());
+        s.save("prod", &snapshot(&["ANALYST"])).unwrap();
         let mut failed = snapshot(&["ANALYST"]);
         failed.datasets[1].error = Some("no access".into());
-        s.save("other", &failed).unwrap();
-        let t = s.snapshots().unwrap();
-        assert_eq!(t.rows[0][..2], ["2", "other"]);
-        assert_eq!(t.rows[0][5], "1");
-        assert_eq!(t.rows[1][..2], ["1", "default"]);
-        assert_eq!(t.rows[1][5], "0");
+        s.save("dev", &failed).unwrap();
+        let t = s.profiles().unwrap();
+        assert_eq!((t.rows[0][0].as_str(), t.rows[0][4].as_str()), ("dev", "1"));
+        assert_eq!(
+            (t.rows[1][0].as_str(), t.rows[1][4].as_str()),
+            ("prod", "0")
+        );
     }
 
     #[test]
-    fn diff_lists_added_and_removed_items_and_flags_failed_datasets() {
+    fn delete_removes_only_the_given_profiles() {
         let mut s = Store::in_memory();
-        assert!(s.last_two().unwrap().is_none());
-        s.save("default", &snapshot(&["ANALYST", "OLD_ROLE"]))
+        s.save("prod", &snapshot(&["A"])).unwrap();
+        s.save("dev", &snapshot(&["B"])).unwrap();
+        assert!(s.delete(Some(&["prod".into(), "ghost".into()])).is_err());
+        assert_eq!(s.profiles().unwrap().rows.len(), 2);
+        assert_eq!(s.delete(Some(&["prod".into()])).unwrap(), 1);
+        assert_eq!(s.profiles().unwrap().rows[0][0], "dev");
+        assert_eq!(s.list(Entity::Roles, "").unwrap().rows[0][0], "B");
+        assert_eq!(s.delete(None).unwrap(), 1);
+        for table in SNAPSHOT_TABLES.iter().chain(&["snapshots"]) {
+            let n: i64 =
+                s.0.query_row(&format!("SELECT COUNT(*) FROM {table}"), [], |r| r.get(0))
+                    .unwrap();
+            assert_eq!(n, 0, "{table}");
+        }
+    }
+
+    #[test]
+    fn migration_keeps_only_the_last_sync_of_each_profile() {
+        let s = Store::in_memory();
+        s.0.execute_batch(
+            "INSERT INTO snapshots (id, profile, account, active_role, created_at) VALUES (1, 'prod', 'A', 'R', 0), (2, 'dev', 'A', 'R', 0), (3, 'prod', 'A', 'R', 0);
+             INSERT INTO roles (snapshot_id, name) VALUES (1, 'OLD'), (2, 'DEV'), (3, 'NEW');",
+        )
+        .unwrap();
+        migrate(&s.0).unwrap();
+        let left: String =
+            s.0.query_row("SELECT group_concat(name) FROM roles ORDER BY 1", [], |r| {
+                r.get(0)
+            })
             .unwrap();
-        let mut next = snapshot(&["ANALYST", "NEW_ROLE"]);
-        next.role_edges.clear();
-        next.datasets[1].error = Some("no access".into());
-        s.save("default", &next).unwrap();
-        assert_eq!(s.last_two().unwrap(), Some((1, 2)));
-        let (t, incomplete) = s.diff(1, 2).unwrap();
-        assert_eq!(
-            t.rows,
-            [
-                ["roles", "added", "NEW_ROLE"],
-                ["roles", "removed", "OLD_ROLE"],
-                ["role_edges", "removed", "ANALYST inherits DATA_READ_ONLY"],
-            ]
-        );
-        assert_eq!(incomplete, ["role_edges"]);
-        assert!(s.diff(1, 1).unwrap().0.rows.is_empty());
-        assert!(s.diff(1, 9).is_err());
-    }
-
-    #[test]
-    fn default_diff_pairs_only_snapshots_of_the_same_account_and_role() {
-        let mut s = Store::in_memory();
-        s.save("prod", &snapshot(&["ANALYST"])).unwrap();
-        assert!(s.last_two().unwrap().is_none());
-        let mut other = snapshot(&["ANALYST"]);
-        other.account = "OTHER".into();
-        other.active_role = "PUBLIC".into();
-        s.save("dev", &other).unwrap();
-        assert!(s.last_two().unwrap().is_none());
-        assert_eq!(
-            s.scope_mismatch(1, 2).unwrap().as_deref(),
-            Some("account ACME vs OTHER, active role ANALYST vs PUBLIC")
-        );
-        s.save("prod", &snapshot(&["ANALYST"])).unwrap();
-        assert_eq!(s.last_two().unwrap(), Some((1, 3)));
-        assert!(s.scope_mismatch(1, 3).unwrap().is_none());
+        assert_eq!(left, "DEV,NEW");
+        assert_eq!(s.profiles().unwrap().rows.len(), 2);
     }
 
     #[test]
@@ -764,7 +744,7 @@ mod tests {
     }
 
     #[test]
-    fn graph_reflects_the_latest_snapshot_and_failed_datasets() {
+    fn graph_reflects_the_shown_profile_and_failed_datasets() {
         let mut s = Store::in_memory();
         let mut snap = snapshot(&["ANALYST"]);
         snap.datasets[1].name = "role_edges".into();
@@ -782,40 +762,6 @@ mod tests {
     }
 
     #[test]
-    fn delete_snapshots_removes_only_the_given_ids() {
-        let mut s = Store::in_memory();
-        s.save("default", &snapshot(&["A"])).unwrap();
-        s.save("default", &snapshot(&["B"])).unwrap();
-        assert_eq!(s.delete_snapshots(Some(&[1])).unwrap(), 1);
-        let left = s.snapshots().unwrap();
-        assert_eq!(left.rows.len(), 1);
-        assert_eq!(left.rows[0][0], "2");
-        assert_eq!(s.list(Entity::Roles, "").unwrap().rows.len(), 1);
-    }
-
-    #[test]
-    fn delete_snapshots_with_unknown_id_deletes_nothing() {
-        let mut s = Store::in_memory();
-        s.save("default", &snapshot(&["A"])).unwrap();
-        assert!(s.delete_snapshots(Some(&[1, 99])).is_err());
-        assert_eq!(s.snapshots().unwrap().rows.len(), 1);
-    }
-
-    #[test]
-    fn delete_all_empties_every_snapshot_table() {
-        let mut s = Store::in_memory();
-        s.save("default", &snapshot(&["A"])).unwrap();
-        s.save("default", &snapshot(&["B"])).unwrap();
-        assert_eq!(s.delete_snapshots(None).unwrap(), 2);
-        for table in SNAPSHOT_TABLES.iter().chain(&["snapshots"]) {
-            let n: i64 =
-                s.0.query_row(&format!("SELECT COUNT(*) FROM {table}"), [], |r| r.get(0))
-                    .unwrap();
-            assert_eq!(n, 0, "{table}");
-        }
-    }
-
-    #[test]
     fn failed_dataset_is_reported_with_its_error() {
         let mut s = Store::in_memory();
         let mut snap = snapshot(&["ANALYST"]);
@@ -830,10 +776,11 @@ mod tests {
     fn migration_adds_error_column_to_old_databases() {
         let conn = Connection::open_in_memory().unwrap();
         conn.execute_batch(
-            "CREATE TABLE snapshots (id INTEGER PRIMARY KEY, fingerprint TEXT);
+            "CREATE TABLE snapshots (id INTEGER PRIMARY KEY, profile TEXT);
              CREATE TABLE datasets (snapshot_id INTEGER, name TEXT);",
         )
         .unwrap();
+        conn.execute_batch(SCHEMA).unwrap();
         migrate(&conn).unwrap();
         migrate(&conn).unwrap();
         conn.execute("UPDATE datasets SET error = NULL", [])
@@ -909,7 +856,7 @@ mod tests {
     }
 
     #[test]
-    fn refresh_without_snapshot_fails() {
+    fn refresh_before_any_sync_fails() {
         let mut s = Store::in_memory();
         assert!(
             s.refresh(Entity::Users, "JANE", &Snapshot::default())

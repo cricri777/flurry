@@ -227,8 +227,12 @@ pub fn render(
         .collect();
 
     let tab_name = |tab: Tab| format!("{tab:?}");
-    let list_title = tab_name(s.tab);
+    let list_title = match s.profile.as_str() {
+        "" => tab_name(s.tab),
+        profile => format!("{} · {profile}", tab_name(s.tab)),
+    };
     let detail_title = match &s.picker {
+        Some(p) if p.view => "Show profile",
         Some(_) => "Sync from profile",
         None => items.get(cursor).map_or("Details", |n| n.as_str()),
     };
@@ -290,6 +294,9 @@ pub fn render(
         None if window.is_some_and(|st| st.finished) => "Enter/Esc close",
         None if window.is_some() => "Esc/q cancel  b hide",
         None if s.sync_status.is_some() => &background,
+        None if s.picker.as_ref().is_some_and(|p| p.view) => {
+            "j/k ^d/^u choose  Enter show  Esc/q cancel"
+        }
         None if s.picker.is_some() => "j/k ^d/^u choose  Enter sync  Esc/q cancel",
         None if s.focus == Focus::Detail && !s.detail_filter.is_empty() => {
             "n/N match  Enter open  y copy  / search  Esc clear  q quit"
@@ -300,7 +307,7 @@ pub fn render(
         None if s.focus == Focus::Detail => {
             "Enter open/fold  L/H lineage  ^O back  y copy  h list  / search  R sync  q quit"
         }
-        None => "Tab tabs  j/k ^d/^u move  l detail  y copy  / search  R sync  q quit",
+        None => "Tab tabs  j/k ^d/^u move  l detail  y copy  / search  R sync  P profile  q quit",
     };
     let place = format!(
         "{}/{}",
@@ -418,6 +425,7 @@ mod tests {
         s.picker = Some(crate::modes::Picker {
             profiles: vec!["dev".into(), "prod".into()],
             cursor: 1,
+            view: false,
         });
         let out = render(
             &items,
@@ -428,6 +436,11 @@ mod tests {
             &Theme::terminal(),
         );
         assert!(out.contains("Sync from profile") && out.contains("prod"));
+        s.picker.as_mut().unwrap().view = true;
+        s.profile = "dev".into();
+        let out = render(&items, &[], &mut s, 100, 10, &Theme::terminal());
+        assert!(out.contains("Show profile") && out.contains("Roles · dev"));
+        assert!(status_line(&out).contains("Enter show"));
         assert!(!out.contains("owner: X") && status_line(&out).contains("Esc/q cancel"));
     }
 
