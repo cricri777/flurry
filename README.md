@@ -43,16 +43,16 @@ It does not replace Snowsight, Snowflake CLI or Snowflake's authorization model;
 
 ## Snowflake metadata collection
 
-Flurry mixes `SHOW` commands (current state, targeted refresh) with `SNOWFLAKE.ACCOUNT_USAGE` views (bulk grants); queries and schema are in [Snowflake metadata](docs/snowflake-metadata.md).
+Flurry collects with `SHOW` commands (current state, no warehouse) and falls back to `SNOWFLAKE.ACCOUNT_USAGE` views for the grants of very large accounts; the sync plan is in [Usage](docs/usage.md#sync), and queries and schema are in [Snowflake metadata](docs/snowflake-metadata.md).
 
 | Entity | Primary source |
 |---|---|
 | User | `SHOW USERS` |
 | Account role | `SHOW ROLES` |
 | Warehouse | `SHOW WAREHOUSES` |
-| User-role assignment | `ACCOUNT_USAGE.GRANTS_TO_USERS`; targeted `SHOW GRANTS TO USER` |
-| Role hierarchy edge | `ACCOUNT_USAGE.GRANTS_TO_ROLES`; targeted `SHOW GRANTS TO ROLE` |
-| Warehouse privilege | `ACCOUNT_USAGE.GRANTS_TO_ROLES`; targeted `SHOW GRANTS ON WAREHOUSE` |
+| User-role assignment | `SHOW GRANTS OF ROLE`; bulk `ACCOUNT_USAGE.GRANTS_TO_USERS` |
+| Role hierarchy edge | `SHOW GRANTS TO ROLE`; bulk `ACCOUNT_USAGE.GRANTS_TO_ROLES` |
+| Warehouse privilege | `SHOW GRANTS TO ROLE`; bulk `ACCOUNT_USAGE.GRANTS_TO_ROLES` |
 
 Rules:
 

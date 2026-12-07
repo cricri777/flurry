@@ -113,7 +113,7 @@ fn spinner(tick: usize) -> char {
     SPINNER[tick % SPINNER.len()]
 }
 
-// "3/5 warehouses" while collecting, "connecting" before the first step.
+// "2/2 grants" while collecting, "connecting" before the first step.
 fn progress_label(status: &SyncStatus) -> String {
     match &status.phase {
         Some(phase) => format!("{}/{STEPS} {phase}", status.done + 1),
@@ -458,14 +458,14 @@ mod tests {
         let out = at(&mut s, 0);
         assert!(out.contains("⠋ [░░░░░░░░░░] connecting"));
         assert!(at(&mut s, 1).contains("⠙ [░░░░░░░░░░]"));
-        st.log("Collecting users...".into());
-        st.log("Collecting roles...".into());
+        st.log("Collecting users, roles and warehouses...".into());
+        st.log("Collecting grants...".into());
         s.sync_status = Some(st.clone());
-        assert!(at(&mut s, 0).contains("[██░░░░░░░░] 2/5 roles"));
+        assert!(at(&mut s, 0).contains("[█████░░░░░] 2/2 grants"));
         st.finish(true);
         s.sync_status = Some(st);
         let out = at(&mut s, 0);
-        assert!(out.contains("Sync prod finished") && out.contains("[████░░░░░░] 2/5"));
+        assert!(out.contains("Sync prod finished") && out.contains("[██████████] 2/2"));
         assert!(!out.contains('⠋') && status_line(&out).contains("Enter/Esc close"));
     }
 
@@ -474,13 +474,15 @@ mod tests {
         let items = vec!["ANALYST".to_string()];
         let mut s = State::new(Tab::Roles);
         let mut st = SyncStatus::new("prod".into());
-        st.log("Collecting warehouses...".into());
+        st.log("Collecting users, roles and warehouses...".into());
         st.shown = false;
         s.sync_status = Some(st);
         let out = render(&items, &[], &mut s, 100, 10, &Theme::terminal());
         assert!(out.contains("ANALYST") && !out.contains("Syncing prod..."));
         let line = status_line(&out);
-        assert!(line.contains("Sync prod 1/5 warehouses") && line.contains("x cancel"));
+        assert!(
+            line.contains("Sync prod 1/2 users, roles and warehouses") && line.contains("x cancel")
+        );
     }
 
     #[test]

@@ -45,12 +45,12 @@ It honors `SNOWFLAKE_HOME`, `~/.snowflake` and `~/.config/snowflake`, marks the 
 account = "<ORG>-<ACCOUNT>"
 user = "<login name>"
 authenticator = "username_password_mfa"
-role = "<role with ACCOUNT_USAGE access>"
+role = "<role that can see the grants>"
 warehouse = "<warehouse>"
 ```
 
 3. Have them run `chmod 600 ~/.config/snowflake/config.toml`, then re-run `connections.py` to confirm it parses.
-4. Prefer a read-only role over `ACCOUNTADMIN`; `sync` needs access to `SNOWFLAKE.ACCOUNT_USAGE` and a warehouse.
+4. Prefer a read-only role over `ACCOUNTADMIN`; what `sync` needs is in [Usage](../../../docs/usage.md#sync).
 
 ## 4. Hand over the live command
 
