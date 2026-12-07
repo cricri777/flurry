@@ -288,7 +288,7 @@ pub fn render(
     let hint = match &s.notice {
         Some(notice) => notice.as_str(),
         None if window.is_some_and(|st| st.finished) => "Enter/Esc close",
-        None if window.is_some() => "Esc/q hide  x cancel",
+        None if window.is_some() => "Esc/q cancel  b hide",
         None if s.sync_status.is_some() => &background,
         None if s.picker.is_some() => "j/k ^d/^u choose  Enter sync  Esc/q cancel",
         None if s.focus == Focus::Detail && !s.detail_filter.is_empty() => {
@@ -442,7 +442,7 @@ mod tests {
         let out = render(&items, &[], &mut s, 100, 10, &Theme::terminal());
         assert!(out.contains("Syncing prod...") && out.contains("step 18"));
         assert!(!out.contains("step 0 ") && !out.contains("ANALYST"));
-        assert!(status_line(&out).contains("Esc/q hide  x cancel"));
+        assert!(status_line(&out).contains("Esc/q cancel  b hide"));
     }
 
     #[test]

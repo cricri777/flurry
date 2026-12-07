@@ -1,8 +1,9 @@
 use crate::config::{self, Connection};
 use serde_json::{Value, json};
-use std::io::{Read, Write};
-use std::net::TcpListener;
 use std::process::Command;
+use std::sync::Mutex;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::TcpListener;
 use uuid::Uuid;
 
 const APP: (&str, &str) = ("flurry", "0.1.0");
@@ -11,6 +12,8 @@ pub struct Session {
     http: reqwest::Client,
     base: String,
     token: String,
+    /// Request id and SQL of the statement in flight.
+    running: Mutex<Option<(String, String)>>,
 }
 
 /// Result rows as strings, with column names lowercased.
@@ -116,28 +119,17 @@ fn save_cache(c: &Connection, token: &str, expires: u64) {
 // Waits for the IdP redirect to localhost and extracts the `token` query parameter.
 const BROWSER_LOGIN_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(120);
 
-fn wait_for_token(listener: TcpListener) -> Result<String, String> {
-    listener.set_nonblocking(true).map_err(|e| e.to_string())?;
-    let deadline = std::time::Instant::now() + BROWSER_LOGIN_TIMEOUT;
-    let mut s = loop {
-        match listener.accept() {
-            Ok((s, _)) => break s,
-            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
-                if std::time::Instant::now() > deadline {
-                    return Err("Timed out waiting for the browser login".into());
-                }
-                std::thread::sleep(std::time::Duration::from_millis(100));
-            }
-            Err(e) => return Err(e.to_string()),
-        }
-    };
-    s.set_nonblocking(false).map_err(|e| e.to_string())?;
+async fn wait_for_token(listener: TcpListener) -> Result<String, String> {
+    let (mut s, _) = tokio::time::timeout(BROWSER_LOGIN_TIMEOUT, listener.accept())
+        .await
+        .map_err(|_| "Timed out waiting for the browser login")?
+        .map_err(|e| e.to_string())?;
     let mut buf = [0u8; 8192];
-    let n = s.read(&mut buf).map_err(|e| e.to_string())?;
+    let n = s.read(&mut buf).await.map_err(|e| e.to_string())?;
     let req = String::from_utf8_lossy(&buf[..n]);
-    let _ = s.write_all(
-        b"HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nConnection: close\r\n\r\nLogin complete, you can close this tab.",
-    );
+    let _ = s
+        .write_all(b"HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nConnection: close\r\n\r\nLogin complete, you can close this tab.")
+        .await;
     req.split("token=")
         .nth(1)
         .and_then(|t| t.split([' ', '&']).next())
@@ -163,6 +155,7 @@ impl Session {
             http: reqwest::Client::new(),
             base,
             token: "t".into(),
+            running: Mutex::default(),
         }
     }
 
@@ -181,6 +174,7 @@ impl Session {
                 http: reqwest::Client::new(),
                 base: endpoint(c)?.2,
                 token,
+                running: Mutex::default(),
             };
             if s.query("SELECT 1").await.is_ok() {
                 return Ok(s);
@@ -199,7 +193,9 @@ impl Session {
     ) -> Result<Self, String> {
         let (name, user, base) = endpoint(c)?;
         let http = reqwest::Client::new();
-        let listener = TcpListener::bind("127.0.0.1:0").map_err(|e| e.to_string())?;
+        let listener = TcpListener::bind("127.0.0.1:0")
+            .await
+            .map_err(|e| e.to_string())?;
         let port = listener.local_addr().map_err(|e| e.to_string())?.port();
         let auth = post(
             http.post(format!(
@@ -219,9 +215,7 @@ impl Session {
 
         log(&format!("Opening browser for SSO: {sso_url}"));
         let _ = Command::new("xdg-open").arg(sso_url).spawn();
-        let token = tokio::task::spawn_blocking(move || wait_for_token(listener))
-            .await
-            .map_err(|e| e.to_string())??;
+        let token = wait_for_token(listener).await?;
         Self::finish(
             http,
             base,
@@ -324,18 +318,24 @@ impl Session {
                 now() + d["validityInSeconds"].as_u64().unwrap_or(3600),
             );
         }
-        Ok(Self { http, base, token })
+        Ok(Self {
+            http,
+            base,
+            token,
+            running: Mutex::default(),
+        })
     }
 
     /// Runs a read-only statement and returns all rows, following result chunks.
     pub async fn query(&self, sql: &str) -> Result<Rows, String> {
         guard(sql)?;
-        let v = post(
+        let id = rid();
+        *self.running.lock().unwrap() = Some((id.clone(), sql.to_string()));
+        let sent = post(
             self.http
                 .post(format!(
-                    "{}/queries/v1/query-request?requestId={}",
-                    self.base,
-                    rid()
+                    "{}/queries/v1/query-request?requestId={id}",
+                    self.base
                 ))
                 .header(
                     "Authorization",
@@ -343,14 +343,36 @@ impl Session {
                 )
                 .json(&json!({"sqlText": sql, "asyncExec": false, "sequenceId": 1})),
         )
-        .await?;
-        let v = self.wait_result(v).await?;
+        .await;
+        let v = match sent {
+            Ok(v) => self.wait_result(v).await,
+            Err(e) => Err(e),
+        };
+        self.running.lock().unwrap().take();
+        let v = v?;
         let d = check(&v)?;
         let mut rows = rows_from(d);
         for chunk in d["chunks"].as_array().into_iter().flatten() {
             rows.rows.extend(self.chunk(d, chunk).await?);
         }
         Ok(rows)
+    }
+
+    /// Asks Snowflake to stop the statement in flight, if any; best effort.
+    pub async fn abort(&self) {
+        let Some((id, sql)) = self.running.lock().unwrap().take() else {
+            return;
+        };
+        let url = format!("{}/queries/v1/abort-request?requestId={}", self.base, rid());
+        let request = self
+            .http
+            .post(url)
+            .header(
+                "Authorization",
+                format!("Snowflake Token=\"{}\"", self.token),
+            )
+            .json(&json!({"sqlText": sql, "requestId": id}));
+        let _ = post(request).await;
     }
 
     // Snowflake answers a query running past ~45s with an in-progress code; its result is polled from `getResultUrl`.
@@ -432,6 +454,8 @@ fn parse_rows(v: &Value) -> Vec<Vec<Option<String>>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
 
     #[test]
     fn guard_allows_only_show_and_select() {
@@ -509,6 +533,7 @@ mod tests {
             http: reqwest::Client::new(),
             base,
             token: "t".into(),
+            running: Mutex::default(),
         };
         let rows = s.query("SELECT 1").await.unwrap();
         assert_eq!(rows.rows.len(), 2);
@@ -516,6 +541,21 @@ mod tests {
         assert!(seen[0].starts_with("POST /queries/v1/query-request"));
         assert_eq!(seen[1], "GET /queries/q1/result HTTP/1.1");
         assert_eq!(seen[2], "GET /queries/q1/result HTTP/1.1");
+    }
+
+    #[tokio::test]
+    async fn abort_stops_only_the_statement_in_flight() {
+        let (base, server) = mock(vec![json!({"success": true}).to_string()]);
+        let s = Session {
+            http: reqwest::Client::new(),
+            base,
+            token: "t".into(),
+            running: Mutex::new(Some(("id".into(), "SELECT 1".into()))),
+        };
+        s.abort().await;
+        s.abort().await;
+        let seen = server.join().unwrap();
+        assert!(seen[0].starts_with("POST /queries/v1/abort-request?requestId="));
     }
 
     #[test]

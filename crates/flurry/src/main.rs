@@ -21,6 +21,7 @@ use std::io::{Write, stdout};
 use std::sync::mpsc;
 use std::time::Duration;
 use store::{Entity, Store, Table};
+use tokio::sync::oneshot;
 
 #[derive(Parser)]
 #[command(
@@ -602,19 +603,48 @@ enum SyncMsg {
     Done(Result<Box<collect::Snapshot>, String>),
 }
 
-fn start_sync(profile: String) -> (tokio::task::JoinHandle<()>, mpsc::Receiver<SyncMsg>) {
+struct RunningSync {
+    task: tokio::task::JoinHandle<()>,
+    rx: mpsc::Receiver<SyncMsg>,
+    /// Dropping it cancels the sync.
+    cancel: oneshot::Sender<()>,
+}
+
+// Like `collect_snapshot`, but stops the login or the statement in flight once `cancel` resolves.
+async fn collect_cancellable(
+    profile: &str,
+    log: &(dyn Fn(&str) + Send + Sync),
+    mut cancel: oneshot::Receiver<()>,
+) -> Result<collect::Snapshot, String> {
+    const CANCELLED: &str = "Sync cancelled";
+    let connection = config::load(Some(profile))?;
+    let session = tokio::select! {
+        _ = &mut cancel => return Err(CANCELLED.into()),
+        session = Session::connect(&connection, log, false) => session?,
+    };
+    tokio::select! {
+        _ = cancel => {
+            session.abort().await;
+            Err(CANCELLED.into())
+        }
+        snapshot = collect::collect(&session, log) => snapshot,
+    }
+}
+
+fn start_sync(profile: String) -> RunningSync {
     let (tx, rx) = mpsc::channel();
+    let (cancel, cancelled) = oneshot::channel();
     let task = tokio::spawn(async move {
         let log_tx = tx.clone();
         let log = move |line: &str| {
             let _ = log_tx.send(SyncMsg::Line(line.to_string()));
         };
-        let result = collect_snapshot(Some(&profile), &log, false)
+        let result = collect_cancellable(&profile, &log, cancelled)
             .await
             .map(Box::new);
         let _ = tx.send(SyncMsg::Done(result));
     });
-    (task, rx)
+    RunningSync { task, rx, cancel }
 }
 
 fn drain_sync(
@@ -734,10 +764,12 @@ async fn run_tui(
     mut s: State,
     theme: &ui::Theme,
 ) -> std::io::Result<()> {
-    let mut running: Option<(tokio::task::JoinHandle<()>, mpsc::Receiver<SyncMsg>)> = None;
+    let mut running: Option<RunningSync> = None;
+    // Cancelled syncs that may still be telling Snowflake to stop.
+    let mut stopping = Vec::new();
     while !s.quit {
-        if let Some((_, rx)) = &running {
-            let (_, done) = drain_sync(rx, &mut s, store, graph)?;
+        if let Some(sync) = &running {
+            let (_, done) = drain_sync(&sync.rx, &mut s, store, graph)?;
             if done {
                 running = None;
             }
@@ -839,14 +871,23 @@ async fn run_tui(
         let line = lines.get(s.scroll);
         s = handle_key(s, key, size, ui::list_rows(h as usize), line);
         if s.sync_status.is_none()
-            && let Some((task, _)) = running.take()
+            && let Some(RunningSync { task, cancel, .. }) = running.take()
         {
-            task.abort();
+            drop(cancel);
+            stopping.push(task);
         }
         if let Some(profile) = s.sync.take() {
             s.sync_status = Some(SyncStatus::new(profile.clone()));
             running = Some(start_sync(profile));
         }
+    }
+    if let Some(RunningSync { task, cancel, .. }) = running {
+        drop(cancel);
+        stopping.push(task);
+    }
+    // Lets the abort requests leave before the runtime shuts down.
+    for task in stopping {
+        let _ = tokio::time::timeout(Duration::from_secs(3), task).await;
     }
     Ok(())
 }
