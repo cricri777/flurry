@@ -4,6 +4,7 @@ use futures_util::{StreamExt, TryStreamExt, stream};
 
 type Field = Option<String>;
 
+#[derive(Clone)]
 pub struct User {
     pub name: String,
     pub login_name: Field,
@@ -12,13 +13,17 @@ pub struct User {
     pub created_on: Field,
 }
 
+#[derive(Clone)]
 pub struct Role {
     pub name: String,
     pub owner: Field,
     pub created_on: Field,
     pub comment: Field,
+    /// Number of users holding the role directly, as SHOW ROLES reports it; not stored.
+    pub assigned_to_users: Field,
 }
 
+#[derive(Clone)]
 pub struct Warehouse {
     pub name: String,
     pub owner: Field,
@@ -28,6 +33,7 @@ pub struct Warehouse {
     pub comment: Field,
 }
 
+#[derive(Clone)]
 pub struct UserRole {
     pub user: String,
     pub role: String,
@@ -36,6 +42,7 @@ pub struct UserRole {
 }
 
 /// Parent role inherits the privileges of the child role.
+#[derive(Clone)]
 pub struct RoleEdge {
     pub parent: String,
     pub child: String,
@@ -43,6 +50,7 @@ pub struct RoleEdge {
     pub created_on: Field,
 }
 
+#[derive(Clone)]
 pub struct WarehousePrivilege {
     pub role: String,
     pub warehouse: String,
@@ -52,6 +60,7 @@ pub struct WarehousePrivilege {
 }
 
 /// Any privilege granted to a role; `name` is the fully qualified object name.
+#[derive(Clone)]
 pub struct Grant {
     pub role: String,
     pub privilege: String,
@@ -62,6 +71,7 @@ pub struct Grant {
 }
 
 /// Provenance of one collected dataset.
+#[derive(Clone)]
 pub struct Dataset {
     pub name: String,
     pub source: &'static str,
@@ -72,7 +82,7 @@ pub struct Dataset {
     pub error: Option<String>,
 }
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub struct Snapshot {
     pub account: String,
     pub fingerprint: String,
@@ -310,6 +320,7 @@ fn role_at(r: &Rows, i: usize) -> Role {
         owner: r.get(i, "owner"),
         created_on: r.get(i, "created_on"),
         comment: r.get(i, "comment"),
+        assigned_to_users: r.get(i, "assigned_to_users"),
     }
 }
 
@@ -397,14 +408,19 @@ fn role_grants(r: &Rows) -> Vec<Grant> {
 /// Number of "Collecting ..." steps `collect` logs, for the TUI progress bar.
 pub const STEPS: usize = 2;
 
-// Above this many roles one bulk ACCOUNT_USAGE read beats two SHOW GRANTS per role.
-const FANOUT_MAX_ROLES: usize = 1000;
-const CONCURRENCY: usize = 16;
+// Above this many roles one bulk ACCOUNT_USAGE read beats the SHOW GRANTS per role.
+const FANOUT_MAX_ROLES: usize = 4000;
+const CONCURRENCY: usize = 64;
 
 const GRANT_DATASETS: [&str; 3] = ["role_edges", "warehouse_privileges", "role_grants"];
 
 /// Collects a full metadata snapshot; access denied on a grant dataset records it as failed, any other error aborts.
-pub async fn collect(s: &Session, log: Log<'_>) -> Result<Snapshot, String> {
+/// `listed` receives the users, roles and warehouses as soon as they are known, before the slower grants.
+pub async fn collect(
+    s: &Session,
+    log: Log<'_>,
+    listed: &(dyn Fn(&Snapshot) + Sync),
+) -> Result<Snapshot, String> {
     let started = std::time::Instant::now();
     let mut snap = Snapshot::default();
 
@@ -430,6 +446,7 @@ pub async fn collect(s: &Session, log: Log<'_>) -> Result<Snapshot, String> {
     ] {
         snap.datasets.push(dataset(name, source, None, rows));
     }
+    listed(&snap);
 
     if snap.roles.len() <= FANOUT_MAX_ROLES {
         log("Collecting grants...");
@@ -445,21 +462,24 @@ pub async fn collect(s: &Session, log: Log<'_>) -> Result<Snapshot, String> {
     Ok(snap)
 }
 
-// Current grants from two SHOW GRANTS per role, run concurrently; they need no warehouse.
+// Current grants from SHOW GRANTS per role, run concurrently; they need no warehouse.
+// OF ROLE only lists the users here, so it is skipped for a role SHOW ROLES reports as assigned to no user.
 async fn show_grants(s: &Session, log: Log<'_>, snap: &mut Snapshot) -> Result<(), String> {
-    let sql: Vec<String> = snap
-        .roles
-        .iter()
-        .flat_map(|r| {
-            let q = quote_ident(&r.name);
-            [
-                format!("SHOW GRANTS TO ROLE {q}"),
-                format!("SHOW GRANTS OF ROLE {q}"),
-            ]
-        })
-        .collect();
+    // (role index, whether the statement is OF ROLE) for each statement.
+    let mut plan = Vec::new();
+    let mut sql = Vec::new();
+    for (i, r) in snap.roles.iter().enumerate() {
+        let q = quote_ident(&r.name);
+        plan.push((i, false));
+        sql.push(format!("SHOW GRANTS TO ROLE {q}"));
+        if r.assigned_to_users.as_deref() != Some("0") {
+            plan.push((i, true));
+            sql.push(format!("SHOW GRANTS OF ROLE {q}"));
+        }
+    }
     log(&format!(
-        "> SHOW GRANTS TO ROLE / OF ROLE for {} roles",
+        "> SHOW GRANTS TO ROLE / OF ROLE: {} statements for {} roles",
+        sql.len(),
         snap.roles.len()
     ));
     // Collected first: a lazy closure here makes the sync future fail the `Send` check of `tokio::spawn`.
@@ -475,12 +495,16 @@ async fn show_grants(s: &Session, log: Log<'_>, snap: &mut Snapshot) -> Result<(
                 "  {} rows",
                 results.iter().map(|r| r.rows.len()).sum::<usize>()
             ));
-            for (role, pair) in snap.roles.iter().zip(results.chunks(2)) {
-                let (edges, privileges) = split_role_grants(&pair[0]);
-                snap.role_edges.extend(edges);
-                snap.warehouse_privileges.extend(privileges);
-                snap.grants.extend(role_grants(&pair[0]));
-                snap.user_roles.extend(role_holders(&role.name, &pair[1]).0);
+            for ((role, of_role), rows) in plan.into_iter().zip(&results) {
+                if of_role {
+                    let holders = role_holders(&snap.roles[role].name, rows).0;
+                    snap.user_roles.extend(holders);
+                } else {
+                    let (edges, privileges) = split_role_grants(rows);
+                    snap.role_edges.extend(edges);
+                    snap.warehouse_privileges.extend(privileges);
+                    snap.grants.extend(role_grants(rows));
+                }
             }
             let rows = [
                 snap.role_edges.len(),
@@ -677,7 +701,7 @@ mod tests {
 
     #[tokio::test]
     async fn sync_collects_grants_from_show_commands_only() {
-        let snap = collect(&mock(account), &|_| {}).await.unwrap();
+        let snap = collect(&mock(account), &|_| {}, &|_| {}).await.unwrap();
         assert_eq!(
             (snap.account.as_str(), snap.active_role.as_str()),
             ("AB123", "AUDITOR")
@@ -713,6 +737,35 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn roles_assigned_to_no_user_skip_show_grants_of_role() {
+        fn counted(sql: &str) -> Answer {
+            match sql {
+                s if s.starts_with("SHOW ROLES") => Ok((
+                    vec!["name", "assigned_to_users"],
+                    vec![vec!["ANALYST", "1"], vec!["READER", "0"]],
+                )),
+                "SHOW GRANTS OF ROLE \"READER\"" => Err("must not be asked"),
+                _ => account(sql),
+            }
+        }
+        let listed = std::sync::Mutex::new(Vec::new());
+        let snap = collect(&mock(counted), &|_| {}, &|s| {
+            listed
+                .lock()
+                .unwrap()
+                .push((s.roles.len(), s.grants.len(), s.datasets.len()))
+        })
+        .await
+        .unwrap();
+        // The lists are handed over once, before any grant is collected.
+        assert_eq!(*listed.lock().unwrap(), [(2, 0, 3)]);
+        assert_eq!(snap.user_roles.len(), 1);
+        assert_eq!(snap.role_edges.len(), 1);
+        assert_eq!(snap.grants.len(), 3);
+        assert!(snap.datasets.iter().all(|d| d.error.is_none()));
+    }
+
+    #[tokio::test]
     async fn denied_show_grants_marks_the_grant_datasets_failed() {
         fn denied(sql: &str) -> Answer {
             if sql.starts_with("SHOW GRANTS OF") {
@@ -720,7 +773,7 @@ mod tests {
             }
             account(sql)
         }
-        let snap = collect(&mock(denied), &|_| {}).await.unwrap();
+        let snap = collect(&mock(denied), &|_| {}, &|_| {}).await.unwrap();
         let failed: Vec<&str> = snap
             .datasets
             .iter()
@@ -747,7 +800,7 @@ mod tests {
             }
             account(sql)
         }
-        assert!(collect(&mock(broken), &|_| {}).await.is_err());
+        assert!(collect(&mock(broken), &|_| {}, &|_| {}).await.is_err());
     }
 
     fn rows<const N: usize>(cols: [&str; N], data: &[[&str; N]]) -> Rows {

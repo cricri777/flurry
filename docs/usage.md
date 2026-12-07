@@ -47,9 +47,10 @@ flurry [command]
 
 ## Sync
 
-- A sync runs `SHOW USERS`, `SHOW ROLES` and `SHOW WAREHOUSES` (paged) concurrently, then `SHOW GRANTS TO ROLE` and `SHOW GRANTS OF ROLE` for every role, 16 at a time; this takes a few seconds, needs no warehouse and gives current grants.
+- A sync runs `SHOW USERS`, `SHOW ROLES` and `SHOW WAREHOUSES` (paged) concurrently, then `SHOW GRANTS TO ROLE` for every role and `SHOW GRANTS OF ROLE` for every role assigned to at least one user, 64 at a time; this needs no warehouse and gives current grants. Requests Snowflake throttles (HTTP 429 or 503) are retried for about 15 seconds before the sync fails.
+- In the TUI the users, roles and warehouses are shown as soon as they are listed, while the grants are still being collected: until the sync ends, the grants are those of the previous sync of the same account, or are reported as not collected yet.
 - Without `MANAGE GRANTS`, `SHOW GRANTS` lists only the objects the active role can see, so the grants may be incomplete.
-- Above 1000 roles the grants come from `SNOWFLAKE.ACCOUNT_USAGE` instead: the active role then needs access to it and a warehouse, the queries can take several minutes (flurry polls until Snowflake returns the result) and the data can be up to 120 minutes old; `status` labels it.
+- Above 4000 roles the grants come from `SNOWFLAKE.ACCOUNT_USAGE` instead: the active role then needs access to it and a warehouse, the queries can take several minutes (flurry polls until Snowflake returns the result) and the data can be up to 120 minutes old; `status` labels it.
 - A sync is written in one transaction, so a failed sync keeps the profile's previous data.
 - If the active role is denied a grant query, the rest is still saved, `status` shows that dataset as `FAILED` with the error (its data is unknown, not empty) and `sync` exits with status 1; any other error aborts the sync.
 - Only `SHOW` and `SELECT` statements are ever sent, and user email addresses are not collected.

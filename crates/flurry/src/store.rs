@@ -272,6 +272,61 @@ impl Store {
         tx.commit().map_err(e)
     }
 
+    /// Stores the users, roles and warehouses of a sync whose grants are still being collected.
+    /// Grants of an earlier sync of the same account stay until `save` replaces them; otherwise
+    /// the grant datasets are recorded as pending, so they read as unknown, not empty.
+    pub fn save_listed(&mut self, profile: &str, s: &Snapshot) -> Result<(), String> {
+        let previous: Option<i64> = self
+            .0
+            .query_row(
+                "SELECT MAX(id) FROM snapshots WHERE profile = ? AND fingerprint = ?",
+                params![profile, s.fingerprint],
+                |r| r.get(0),
+            )
+            .map_err(e)?;
+        let Some(id) = previous else {
+            let mut pending = s.clone();
+            for name in [
+                "user_roles",
+                "role_edges",
+                "warehouse_privileges",
+                "role_grants",
+            ] {
+                pending.datasets.push(crate::collect::Dataset {
+                    name: name.into(),
+                    source: "sync in progress",
+                    latency_minutes: None,
+                    rows: 0,
+                    collected_at: 0,
+                    error: Some(
+                        "not collected yet: the sync is still running or was cancelled".into(),
+                    ),
+                });
+            }
+            return self.save(profile, &pending);
+        };
+        let tx = self.0.transaction().map_err(e)?;
+        for table in ["users", "roles", "warehouses"] {
+            tx.execute(
+                &format!("DELETE FROM {table} WHERE snapshot_id = ?"),
+                params![id],
+            )
+            .map_err(e)?;
+            tx.execute(
+                "DELETE FROM datasets WHERE snapshot_id = ? AND name = ?",
+                params![id, table],
+            )
+            .map_err(e)?;
+        }
+        tx.execute(
+            "UPDATE snapshots SET active_role = ? WHERE id = ?",
+            params![s.active_role, id],
+        )
+        .map_err(e)?;
+        insert_rows(&tx, id, s)?;
+        tx.commit().map_err(e)
+    }
+
     /// Replaces one entity and its grants in the shown profile with freshly collected rows.
     pub fn refresh(&mut self, entity: Entity, name: &str, s: &Snapshot) -> Result<(), String> {
         let id = self.current()?.ok_or(NOT_SYNCED)?;
@@ -565,6 +620,7 @@ mod tests {
                     owner: Some("SECURITYADMIN".into()),
                     created_on: None,
                     comment: None,
+                    assigned_to_users: None,
                 })
                 .collect(),
             warehouses: vec![Warehouse {
@@ -823,6 +879,52 @@ mod tests {
         assert_eq!(s.list(Entity::Roles, "%").unwrap().rows.len(), 1);
     }
 
+    fn count(s: &Store, sql: &str) -> i64 {
+        s.0.query_row(sql, [], |r| r.get(0)).unwrap()
+    }
+
+    #[test]
+    fn listed_entities_replace_the_lists_and_keep_the_grants_of_the_same_account() {
+        let mut s = Store::in_memory();
+        s.save("default", &snapshot(&["ANALYST", "OTHER"])).unwrap();
+        let (edges, datasets) = (
+            count(&s, "SELECT COUNT(*) FROM role_edges"),
+            count(&s, "SELECT COUNT(*) FROM datasets"),
+        );
+        let mut listed = Snapshot {
+            role_edges: vec![],
+            ..snapshot(&["ANALYST", "OTHER", "NEW"])
+        };
+        let lists = ["users", "roles", "warehouses"];
+        listed.datasets.retain(|d| lists.contains(&d.name.as_str()));
+        s.save_listed("default", &listed).unwrap();
+        assert_eq!(count(&s, "SELECT COUNT(*) FROM snapshots"), 1);
+        assert_eq!(count(&s, "SELECT COUNT(*) FROM roles"), 3);
+        assert_eq!(count(&s, "SELECT COUNT(*) FROM users"), 1);
+        assert_eq!(count(&s, "SELECT COUNT(*) FROM role_edges"), edges);
+        assert_eq!(count(&s, "SELECT COUNT(*) FROM datasets"), datasets);
+    }
+
+    #[test]
+    fn listed_entities_of_a_new_account_mark_the_grants_as_not_collected() {
+        let mut s = Store::in_memory();
+        s.save("default", &snapshot(&["ANALYST"])).unwrap();
+        let listed = Snapshot {
+            fingerprint: "OTHER-ACCOUNT (R1)".into(),
+            role_edges: vec![],
+            datasets: vec![],
+            ..snapshot(&["NEW"])
+        };
+        s.save_listed("default", &listed).unwrap();
+        assert_eq!(count(&s, "SELECT COUNT(*) FROM snapshots"), 1);
+        assert_eq!(count(&s, "SELECT COUNT(*) FROM roles"), 1);
+        assert_eq!(count(&s, "SELECT COUNT(*) FROM role_edges"), 0);
+        assert_eq!(
+            count(&s, "SELECT COUNT(*) FROM datasets WHERE error IS NOT NULL"),
+            4
+        );
+    }
+
     #[test]
     fn refresh_replaces_one_role_and_its_grants_only() {
         let mut s = Store::in_memory();
@@ -833,6 +935,7 @@ mod tests {
                 owner: Some("NEW_OWNER".into()),
                 created_on: None,
                 comment: None,
+                assigned_to_users: None,
             }],
             datasets: vec![Dataset {
                 name: "refresh roles ANALYST".into(),
