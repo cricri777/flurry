@@ -1,4 +1,5 @@
 use crate::config::{self, Connection};
+use futures_util::{StreamExt, stream};
 use serde_json::{Value, json};
 use std::process::Command;
 use std::sync::Mutex;
@@ -137,15 +138,42 @@ async fn wait_for_token(listener: TcpListener) -> Result<String, String> {
         .ok_or("No token in browser callback".into())
 }
 
-async fn post(req: reqwest::RequestBuilder) -> Result<Value, String> {
-    let resp = req
-        .send()
-        .await
-        .map_err(|e| format!("Cannot reach Snowflake: {e}"))?;
-    let status = resp.status();
-    resp.json().await.map_err(|_| {
-        format!("Unexpected response from Snowflake (HTTP {status}); check the account identifier")
-    })
+// Waits before the retries of a throttled request: 0.5s doubling up to 8s, about 15s in all.
+const RETRY_FIRST: std::time::Duration = if cfg!(test) {
+    std::time::Duration::from_millis(1)
+} else {
+    std::time::Duration::from_millis(500)
+};
+const RETRIES: u32 = 5;
+// Result chunks downloaded at a time for one statement.
+const CHUNKS_AT_ONCE: usize = 8;
+
+// Sends the request, retrying while Snowflake throttles it (HTTP 429 or 503).
+async fn post(mut req: reqwest::RequestBuilder) -> Result<Value, String> {
+    let mut wait = RETRY_FIRST;
+    for attempt in 0.. {
+        let again = req.try_clone();
+        let resp = req
+            .send()
+            .await
+            .map_err(|e| format!("Cannot reach Snowflake: {e}"))?;
+        let status = resp.status();
+        match again {
+            Some(next) if matches!(status.as_u16(), 429 | 503) && attempt < RETRIES => {
+                tokio::time::sleep(wait).await;
+                wait *= 2;
+                req = next;
+            }
+            _ => {
+                return resp.json().await.map_err(|_| {
+                    format!(
+                        "Unexpected response from Snowflake (HTTP {status}); check the account identifier"
+                    )
+                });
+            }
+        }
+    }
+    unreachable!("the loop returns")
 }
 
 impl Session {
@@ -352,8 +380,12 @@ impl Session {
         let v = v?;
         let d = check(&v)?;
         let mut rows = rows_from(d);
-        for chunk in d["chunks"].as_array().into_iter().flatten() {
-            rows.rows.extend(self.chunk(d, chunk).await?);
+        // Large results come in chunks, downloaded concurrently and appended in order.
+        let chunks: Vec<_> = d["chunks"].as_array().into_iter().flatten().collect();
+        let downloads: Vec<_> = chunks.into_iter().map(|c| self.chunk(d, c)).collect();
+        let mut pages = stream::iter(downloads).buffered(CHUNKS_AT_ONCE);
+        while let Some(page) = pages.next().await {
+            rows.rows.extend(page?);
         }
         Ok(rows)
     }
@@ -541,6 +573,66 @@ mod tests {
         assert!(seen[0].starts_with("POST /queries/v1/query-request"));
         assert_eq!(seen[1], "GET /queries/q1/result HTTP/1.1");
         assert_eq!(seen[2], "GET /queries/q1/result HTTP/1.1");
+    }
+
+    // Like `mock`, but each answer is a full (status line, body) pair.
+    fn mock_raw(answers: Vec<(&'static str, String)>) -> (String, std::thread::JoinHandle<()>) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let handle = std::thread::spawn(move || {
+            for (status, body) in answers {
+                let (mut s, _) = listener.accept().unwrap();
+                let mut buf = [0u8; 8192];
+                let _ = s.read(&mut buf).unwrap();
+                let resp = format!(
+                    "HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                s.write_all(resp.as_bytes()).unwrap();
+            }
+        });
+        (base, handle)
+    }
+
+    #[tokio::test]
+    async fn throttled_requests_are_retried_until_they_pass() {
+        let done = json!({"success": true, "data": {
+            "rowtype": [{"name": "ROLE"}], "rowset": [["A"]]}});
+        let (base, server) = mock_raw(vec![
+            ("429 Too Many Requests", String::new()),
+            ("503 Service Unavailable", "busy".into()),
+            ("200 OK", done.to_string()),
+        ]);
+        let rows = Session::for_test(base).query("SHOW ROLES").await.unwrap();
+        assert_eq!(rows.rows.len(), 1);
+        server.join().unwrap();
+    }
+
+    #[tokio::test]
+    async fn throttling_that_lasts_fails_instead_of_retrying_forever() {
+        let answers = (0..=RETRIES).map(|_| ("429 Too Many Requests", String::new()));
+        let (base, server) = mock_raw(answers.collect());
+        let err = Session::for_test(base).query("SHOW ROLES").await;
+        assert!(err.is_err_and(|e| e.contains("HTTP 429")));
+        server.join().unwrap();
+    }
+
+    #[tokio::test]
+    async fn result_chunks_are_appended_in_order() {
+        // The chunk server answers on its own port; the statement points at it.
+        let (chunks, chunk_server) = mock_raw(vec![
+            ("200 OK", r#"["B"],["C"]"#.into()),
+            ("200 OK", r#"["D"]"#.into()),
+        ]);
+        let first = json!({"success": true, "data": {
+            "rowtype": [{"name": "ROLE"}], "rowset": [["A"]],
+            "chunks": [{"url": format!("{chunks}/1")}, {"url": format!("{chunks}/2")}]}});
+        let (base, server) = mock_raw(vec![("200 OK", first.to_string())]);
+        let rows = Session::for_test(base).query("SHOW ROLES").await.unwrap();
+        let names: Vec<_> = rows.rows.iter().map(|r| r[0].clone().unwrap()).collect();
+        assert_eq!(names, ["A", "B", "C", "D"]);
+        server.join().unwrap();
+        chunk_server.join().unwrap();
     }
 
     #[tokio::test]

@@ -252,7 +252,7 @@ async fn collect_snapshot(
     can_prompt: bool,
 ) -> Result<collect::Snapshot, String> {
     let session = Session::connect(&config::load(profile)?, log, can_prompt).await?;
-    collect::collect(&session, log).await
+    collect::collect(&session, log, &|_| {}).await
 }
 
 // Name a sync without `-p` is stored under.
@@ -589,6 +589,8 @@ impl Drop for TermGuard {
 
 enum SyncMsg {
     Line(String),
+    /// Users, roles and warehouses, sent before the grants are collected.
+    Listed(Box<collect::Snapshot>),
     Done(Result<Box<collect::Snapshot>, String>),
 }
 
@@ -603,6 +605,7 @@ struct RunningSync {
 async fn collect_cancellable(
     profile: &str,
     log: &(dyn Fn(&str) + Send + Sync),
+    listed: &(dyn Fn(&collect::Snapshot) + Sync),
     mut cancel: oneshot::Receiver<()>,
 ) -> Result<collect::Snapshot, String> {
     const CANCELLED: &str = "Sync cancelled";
@@ -616,7 +619,7 @@ async fn collect_cancellable(
             session.abort().await;
             Err(CANCELLED.into())
         }
-        snapshot = collect::collect(&session, log) => snapshot,
+        snapshot = collect::collect(&session, log, listed) => snapshot,
     }
 }
 
@@ -628,7 +631,11 @@ fn start_sync(profile: String) -> RunningSync {
         let log = move |line: &str| {
             let _ = log_tx.send(SyncMsg::Line(line.to_string()));
         };
-        let result = collect_cancellable(&profile, &log, cancelled)
+        let listed_tx = tx.clone();
+        let listed = move |snap: &collect::Snapshot| {
+            let _ = listed_tx.send(SyncMsg::Listed(Box::new(snap.clone())));
+        };
+        let result = collect_cancellable(&profile, &log, &listed, cancelled)
             .await
             .map(Box::new);
         let _ = tx.send(SyncMsg::Done(result));
@@ -650,6 +657,19 @@ fn drain_sync(
         };
         match msg {
             SyncMsg::Line(line) => status.log(line),
+            SyncMsg::Listed(snap) => match store.save_listed(&status.profile, &snap) {
+                Ok(()) => {
+                    store.view(Some(status.profile.clone()));
+                    s.profile = status.profile.clone();
+                    *graph = store.graph().map_err(std::io::Error::other)?;
+                    status.lines.push(
+                        "Users, roles and warehouses are ready to browse; grants follow".into(),
+                    );
+                }
+                Err(e) => status
+                    .lines
+                    .push(format!("Could not show the lists yet: {e}")),
+            },
             SyncMsg::Done(result) => {
                 let saved = result.and_then(|snap| {
                     store.save(&status.profile, &snap)?;
