@@ -18,7 +18,6 @@ It answers questions that are slow to answer in Snowsight:
 - Which roles does a user hold directly, and which do they inherit?
 - Which roles inherit a role, and which users hold it?
 - Which roles have `USAGE`, `MONITOR`, `OPERATE` or other privileges on a warehouse, and through which role path?
-- What changed between two snapshots?
 
 It does not replace Snowsight, Snowflake CLI or Snowflake's authorization model; it only explores metadata the connected role is allowed to see.
 
@@ -33,7 +32,7 @@ It does not replace Snowsight, Snowflake CLI or Snowflake's authorization model;
 
 ## Interface
 
-`flurry` opens a TUI that reads the latest local snapshot and never syncs on its own; the same application services back the CLI.
+`flurry` opens a TUI that reads the profile synced last and never syncs on its own; the same application services back the CLI.
 
 - Sections: dashboard, users, roles, warehouses, access explorer, snapshots, global search.
 - Local queries are the default; only `sync` contacts Snowflake, and `--offline` forbids any connection.
@@ -97,9 +96,9 @@ The graph engine is pure: it works on typed in-memory nodes and edges, with no S
 
 ## Local storage
 
-- SQLite holds the data, with an in-memory graph built from the selected snapshot at startup.
+- SQLite holds the data, with an in-memory graph built from the shown profile at startup.
 - Data is stored per account, keyed by a stable account fingerprint, and accounts are never mixed.
-- Snapshots are historical and written transactionally; the last good snapshot stays until the new one is validated.
+- Each profile keeps only its last sync, written transactionally; the previous data stays until the new one is saved.
 - Dataset provenance is stored per collection run, and unique constraints prevent duplicate edges.
 - Warehouse runtime state is volatile: keep it separate and timestamped, and never imply it is current.
 - The database lives in the OS application data directory with owner-only permissions where possible.

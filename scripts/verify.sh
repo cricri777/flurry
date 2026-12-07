@@ -23,7 +23,12 @@ expect() {
 
 python3 "$skill/seed.py" "$flurry"
 expect "AB123" "$flurry" status
-"$flurry" snapshots >/dev/null
+expect "default" "$flurry" profiles
+expect "AB123" "$flurry" status -p default
+expect "Nothing synced yet" "$flurry" status -p ghost
+expect "Show profile" python3 "$skill/tui.py" "$flurry" P
+expect "Showing profile default" python3 "$skill/tui.py" "$flurry" P '\r'
+expect "Roles · default" python3 "$skill/tui.py" "$flurry"
 for entity in users roles warehouses; do
   for format in table json csv; do
     "$flurry" "$entity" list --format "$format" >/dev/null
@@ -54,7 +59,8 @@ expect "2/5" python3 "$skill/tui.py" "$flurry" 2 j l / zzz '\r'
 expect "2/3" python3 "$skill/tui.py" "$flurry" 2 / in '\r' n
 expect "3/3" python3 "$skill/tui.py" "$flurry" 2 / in '\r' N
 expect "Copied SALES.PUBLIC.ORDERS" python3 "$skill/tui.py" "$flurry" 2 j j l / sales.public. '\r' n y
-expect "No snapshot yet: press R to sync" tui_empty
+expect "Nothing synced yet: press R to sync" tui_empty
+expect "Nothing synced yet: press R to sync" tui_empty P
 picker=$(tui_empty R)
 for needle in "Sync from profile" "prod" "dev" "Esc/q cancel"; do
   grep -qF -- "$needle" <<<"$picker" || { echo "FAIL: '$needle' missing from the picker"; echo "$picker"; exit 1; }
@@ -67,7 +73,8 @@ for needle in "Sync prod finished" "Failed: Missing 'user'" "0/5" "Enter/Esc clo
 done
 ! tui_empty R '\r' '\r' | grep -qF "finished" || { echo "FAIL: Enter did not close the sync window"; exit 1; }
 
-expect "Deleted 1 snapshot(s)." "$flurry" delete 1
-expect "Deleted 0 snapshot(s)." "$flurry" delete --all
+! "$flurry" delete ghost 2>/dev/null || { echo "FAIL: deleting an unknown profile succeeded"; exit 1; }
+expect "Deleted 1 profile(s)." "$flurry" delete default
+expect "Deleted 0 profile(s)." "$flurry" delete --all
 
 echo "verify: all checks passed"

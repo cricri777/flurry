@@ -57,7 +57,7 @@ The `externalbrowser` login calls `xdg-open`, which WSL may not have. Flurry pri
 
 ```bash
 flurry connection test   # prints the account, user, role and warehouse
-flurry sync              # reads from Snowflake into a local snapshot
+flurry sync              # reads from Snowflake into the local database
 flurry status            # shows what was collected and how fresh it is
 ```
 
@@ -70,11 +70,11 @@ flurry sync --profile test
 
 You can also run `flurry` and press `R` to pick a profile and sync from the TUI (see [TUI keys](usage.md#tui-keys)).
 
-The profile only affects commands that contact Snowflake (`connection test`, `sync`, `refresh`); `status` and the `list` commands read the latest local snapshot, whichever profile created it.
+Each profile keeps its own data and a new sync replaces it; which profile the offline commands read is in [Usage](usage.md#commands).
 
 ## 4. Query users, roles and warehouses
 
-These commands read only the local snapshot, so they work offline.
+These commands read only the local database, so they work offline.
 
 ```bash
 flurry users list
