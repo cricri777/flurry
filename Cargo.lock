@@ -440,7 +440,7 @@ dependencies = [
 
 [[package]]
 name = "flurry"
-version = "0.1.9"
+version = "0.1.10"
 dependencies = [
  "catppuccin",
  "clap",
@@ -459,7 +459,7 @@ dependencies = [
 
 [[package]]
 name = "flurry-graph"
-version = "0.1.9"
+version = "0.1.10"
 
 [[package]]
 name = "foldhash"

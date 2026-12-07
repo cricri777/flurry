@@ -32,10 +32,17 @@ CREATE TABLE IF NOT EXISTS role_grants (
 CREATE INDEX IF NOT EXISTS i_users ON users (snapshot_id, name);
 CREATE INDEX IF NOT EXISTS i_roles ON roles (snapshot_id, name);
 CREATE INDEX IF NOT EXISTS i_warehouses ON warehouses (snapshot_id, name);
-CREATE INDEX IF NOT EXISTS i_user_roles ON user_roles (snapshot_id, user_name);
-CREATE INDEX IF NOT EXISTS i_role_edges ON role_edges (snapshot_id, parent);
-CREATE INDEX IF NOT EXISTS i_wh_priv ON warehouse_privileges (snapshot_id, role_name);
 CREATE INDEX IF NOT EXISTS i_role_grants ON role_grants (snapshot_id, role_name);
+-- Covering indexes: the graph and the detail pane read a profile's grants from them alone,
+-- by either end, without scanning the other profiles' rows or touching the tables.
+DROP INDEX IF EXISTS i_user_roles;
+DROP INDEX IF EXISTS i_role_edges;
+DROP INDEX IF EXISTS i_wh_priv;
+CREATE INDEX IF NOT EXISTS i_user_roles_by_user ON user_roles (snapshot_id, user_name, role_name);
+CREATE INDEX IF NOT EXISTS i_user_roles_by_role ON user_roles (snapshot_id, role_name, user_name);
+CREATE INDEX IF NOT EXISTS i_role_edges_cover ON role_edges (snapshot_id, parent, child);
+CREATE INDEX IF NOT EXISTS i_wh_priv_by_role ON warehouse_privileges (snapshot_id, role_name, warehouse, privilege);
+CREATE INDEX IF NOT EXISTS i_wh_priv_by_wh ON warehouse_privileges (snapshot_id, warehouse, role_name, privilege);
 ";
 
 const SNAPSHOT_TABLES: [&str; 8] = [
@@ -88,7 +95,18 @@ fn migrate(conn: &Connection) -> Result<(), String> {
         conn.execute("ALTER TABLE datasets ADD COLUMN error TEXT", [])
             .map_err(e)?;
     }
-    // Databases written before profiles kept a single sync hold older snapshots.
+    // Databases written before profiles kept a single sync hold older snapshots. Checking first
+    // keeps every start from scanning all the grants once they are gone.
+    let stale: bool = conn
+        .query_row(
+            "SELECT COUNT(*) > COUNT(DISTINCT profile) FROM snapshots",
+            [],
+            |r| r.get(0),
+        )
+        .map_err(e)?;
+    if !stale {
+        return Ok(());
+    }
     let keep = "(SELECT MAX(id) FROM snapshots GROUP BY profile)";
     for table in SNAPSHOT_TABLES {
         conn.execute(
@@ -520,38 +538,46 @@ impl Store {
         Ok(Some(self.table(&sql, &[&role])?.rows))
     }
 
+    // Calls `f` with the text columns of each row, without building a table: the graph reads
+    // every grant of a profile at start, so it skips the per-cell strings of `table`.
+    fn each_row(&self, sql: &str, mut f: impl FnMut(&[&str])) -> Result<(), String> {
+        let mut stmt = self.0.prepare(sql).map_err(e)?;
+        let n = stmt.column_count();
+        let mut rows = stmt.query([]).map_err(e)?;
+        while let Some(r) = rows.next().map_err(e)? {
+            let cells = (0..n)
+                .map(|i| match r.get_ref(i).map_err(e)? {
+                    rusqlite::types::ValueRef::Text(t) => Ok(std::str::from_utf8(t).unwrap_or("")),
+                    _ => Ok(""),
+                })
+                .collect::<Result<Vec<_>, String>>()?;
+            f(&cells);
+        }
+        Ok(())
+    }
+
     /// Builds the RBAC graph of the shown profile, flagging failed datasets as incomplete.
     pub fn graph(&self) -> Result<flurry_graph::Graph, String> {
         let latest = self.scope()?;
         let mut g = flurry_graph::Graph::default();
-        for r in self
-            .table(
-                &format!("SELECT user_name, role_name FROM user_roles WHERE {latest}"),
-                &[],
-            )?
-            .rows
-        {
-            g.add_user_role(&r[0], &r[1]);
-        }
-        for r in self
-            .table(
-                &format!("SELECT parent, child FROM role_edges WHERE {latest}"),
-                &[],
-            )?
-            .rows
-        {
-            g.add_role_edge(&r[0], &r[1]);
-        }
-        let sql = format!(
-            "SELECT role_name, warehouse, privilege FROM warehouse_privileges WHERE {latest}"
-        );
-        for r in self.table(&sql, &[])?.rows {
-            g.add_warehouse_privilege(&r[0], &r[1], &r[2]);
-        }
-        let sql = format!("SELECT name FROM datasets WHERE {latest} AND error IS NOT NULL");
-        for r in self.table(&sql, &[])?.rows {
-            g.mark_incomplete(&r[0]);
-        }
+        self.each_row(
+            &format!("SELECT user_name, role_name FROM user_roles WHERE {latest}"),
+            |r| g.add_user_role(r[0], r[1]),
+        )?;
+        self.each_row(
+            &format!("SELECT parent, child FROM role_edges WHERE {latest}"),
+            |r| g.add_role_edge(r[0], r[1]),
+        )?;
+        self.each_row(
+            &format!(
+                "SELECT role_name, warehouse, privilege FROM warehouse_privileges WHERE {latest}"
+            ),
+            |r| g.add_warehouse_privilege(r[0], r[1], r[2]),
+        )?;
+        self.each_row(
+            &format!("SELECT name FROM datasets WHERE {latest} AND error IS NOT NULL"),
+            |r| g.mark_incomplete(r[0]),
+        )?;
         Ok(g)
     }
 
@@ -792,6 +818,52 @@ mod tests {
             .unwrap();
         assert_eq!(left, "DEV,NEW");
         assert_eq!(s.profiles().unwrap().rows.len(), 2);
+    }
+
+    #[test]
+    fn profile_reads_use_covering_indexes_only() {
+        let s = Store::in_memory();
+        // A database from before the covering indexes gets the old ones replaced.
+        s.0.execute_batch(
+            "CREATE INDEX i_user_roles ON user_roles (snapshot_id, user_name);
+             CREATE INDEX i_role_edges ON role_edges (snapshot_id, parent);",
+        )
+        .unwrap();
+        s.0.execute_batch(SCHEMA).unwrap();
+        for sql in [
+            "SELECT user_name, role_name FROM user_roles WHERE snapshot_id = 1",
+            "SELECT parent, child FROM role_edges WHERE snapshot_id = 1",
+            "SELECT role_name, warehouse, privilege FROM warehouse_privileges WHERE snapshot_id = 1",
+            "SELECT role_name FROM user_roles WHERE user_name = 'A' AND snapshot_id = 1",
+            "SELECT user_name FROM user_roles WHERE role_name = 'A' AND snapshot_id = 1",
+            "SELECT warehouse FROM warehouse_privileges WHERE role_name = 'A' AND snapshot_id = 1",
+            "SELECT role_name FROM warehouse_privileges WHERE warehouse = 'A' AND snapshot_id = 1",
+        ] {
+            let plan: String =
+                s.0.query_row(&format!("EXPLAIN QUERY PLAN {sql}"), [], |r| r.get(3))
+                    .unwrap();
+            assert!(plan.contains("USING COVERING INDEX"), "{sql}: {plan}");
+        }
+        let old: i64 =
+            s.0.query_row(
+                "SELECT COUNT(*) FROM sqlite_master WHERE name IN ('i_user_roles', 'i_role_edges', 'i_wh_priv')",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(old, 0);
+    }
+
+    #[test]
+    fn migration_leaves_one_sync_per_profile_untouched() {
+        let mut s = Store::in_memory();
+        s.save("prod", &snapshot(&["ANALYST"])).unwrap();
+        s.save("dev", &snapshot(&["OTHER"])).unwrap();
+        migrate(&s.0).unwrap();
+        assert_eq!(s.profiles().unwrap().rows.len(), 2);
+        assert_eq!(s.list(Entity::Roles, "").unwrap().rows.len(), 1);
+        s.view(Some("prod".into()));
+        assert_eq!(s.list(Entity::Roles, "").unwrap().rows[0][0], "ANALYST");
     }
 
     #[test]

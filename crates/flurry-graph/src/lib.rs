@@ -1,6 +1,6 @@
 //! Pure in-memory RBAC graph: role traversal and user-to-warehouse access explanations.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 /// Every user implicitly holds this role.
 pub const PUBLIC: &str = "PUBLIC";
@@ -10,7 +10,9 @@ const ACCESS_DATASETS: [&str; 3] = ["user_roles", "role_edges", "warehouse_privi
 
 const MAX_PATHS: usize = 100;
 
-type Names = BTreeMap<String, BTreeSet<String>>;
+// Only looked up by name, so a hash map keeps building the graph of a large account fast;
+// the sets stay ordered because traversals list them in name order.
+type Names = HashMap<String, BTreeSet<String>>;
 
 #[derive(Default)]
 pub struct Graph {
@@ -57,22 +59,13 @@ pub enum Access {
 
 impl Graph {
     pub fn add_user_role(&mut self, user: &str, role: &str) {
-        self.user_roles
-            .entry(user.into())
-            .or_default()
-            .insert(role.into());
+        link(&mut self.user_roles, user, role);
     }
 
     /// `parent` inherits `child` (`GRANT ROLE child TO ROLE parent`).
     pub fn add_role_edge(&mut self, parent: &str, child: &str) {
-        self.children
-            .entry(parent.into())
-            .or_default()
-            .insert(child.into());
-        self.parents
-            .entry(child.into())
-            .or_default()
-            .insert(parent.into());
+        link(&mut self.children, parent, child);
+        link(&mut self.parents, child, parent);
     }
 
     pub fn add_warehouse_privilege(&mut self, role: &str, warehouse: &str, privilege: &str) {
@@ -181,6 +174,18 @@ impl Graph {
     }
 }
 
+// Adds `to` under `from`, allocating only the names not stored yet: a graph is built from
+// every grant of a profile at start, where most names repeat.
+fn link(edges: &mut Names, from: &str, to: &str) {
+    let targets = match edges.get_mut(from) {
+        Some(targets) => targets,
+        None => edges.entry(from.to_string()).or_default(),
+    };
+    if !targets.contains(to) {
+        targets.insert(to.to_string());
+    }
+}
+
 // Breadth-first reachability that ignores cycles and never returns `start`.
 fn reach(edges: &Names, start: &str) -> Vec<String> {
     let mut seen = BTreeSet::new();
@@ -258,6 +263,23 @@ mod tests {
             [("ADMIN", 1, false), ("LEAD", 1, false), ("ADMIN", 2, true)]
         );
         assert!(g.lineage("ADMIN").is_empty());
+    }
+
+    #[test]
+    fn repeated_grants_are_stored_once_and_listed_in_name_order() {
+        let mut g = Graph::default();
+        for _ in 0..2 {
+            g.add_user_role("JANE", "ANALYST");
+            g.add_role_edge("ANALYST", "READER");
+            g.add_role_edge("ANALYST", "LOADER");
+        }
+        g.add_warehouse_privilege("READER", "WH", "USAGE");
+        assert_eq!(g.inherited_roles("ANALYST"), chain(&["LOADER", "READER"]));
+        assert_eq!(g.inheriting_roles("READER"), chain(&["ANALYST"]));
+        assert_eq!(
+            paths(g.access("JANE", "WH", "USAGE")),
+            vec![chain(&["ANALYST", "READER"])]
+        );
     }
 
     #[test]
