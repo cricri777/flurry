@@ -13,12 +13,12 @@ use crossterm::{
     terminal::{self, EnterAlternateScreen, LeaveAlternateScreen},
 };
 use detail::chain;
-use flurry_graph::Access;
+use flurry_graph::{Access, Graph};
 use modes::{Focus, Key, Mode, Picker, State, SyncStatus, Tab, handle_key};
 use serde_json::{Value, json};
 use session::Session;
 use std::io::{Write, stdout};
-use std::sync::mpsc;
+use std::sync::{LazyLock, mpsc};
 use std::time::Duration;
 use store::{Entity, Store, Table};
 use tokio::sync::oneshot;
@@ -463,7 +463,9 @@ fn access(
             return Err(format!("{label} '{name}' is not in the synced data"));
         }
     }
-    let result = store.graph()?.access(user, warehouse, privilege);
+    let result = store
+        .graph()?
+        .access(&store.roles_of(user)?, warehouse, privilege);
     let (verdict, paths, note) = match &result {
         Access::Granted { paths, truncated } => (
             "ACCESS",
@@ -554,7 +556,7 @@ fn theme(flag: Option<ui::ThemeName>) -> Result<ui::ThemeName, String> {
 async fn tui(flag: Option<ui::ThemeName>) -> Result<(), String> {
     let theme = theme(flag)?;
     let mut store = Store::open()?;
-    let mut graph = store.graph()?;
+    let mut graph = load_graph(&store);
     let mut s = State::new(Tab::Roles);
     match store.latest()? {
         Some(latest) => s.profile = latest.rows[0][0].clone(),
@@ -566,6 +568,18 @@ async fn tui(flag: Option<ui::ThemeName>) -> Result<(), String> {
     run_tui(&mut store, &mut graph, s, &theme)
         .await
         .map_err(|e| e.to_string())
+}
+
+// The graph of the shown profile, built on another thread so the queries of the next frame run meanwhile.
+type LazyGraph = LazyLock<Result<Graph, String>, Box<dyn FnOnce() -> Result<Graph, String>>>;
+
+fn load_graph(store: &Store) -> LazyGraph {
+    let loading = store.graph_in_background();
+    LazyLock::new(Box::new(move || {
+        loading
+            .join()
+            .map_err(|_| "building the graph panicked".to_string())?
+    }))
 }
 
 fn enter_terminal() -> std::io::Result<()> {
@@ -647,7 +661,7 @@ fn drain_sync(
     rx: &mpsc::Receiver<SyncMsg>,
     s: &mut State,
     store: &mut Store,
-    graph: &mut flurry_graph::Graph,
+    graph: &mut LazyGraph,
 ) -> std::io::Result<(bool, bool)> {
     let (mut any, mut done) = (false, false);
     while let Ok(msg) = rx.try_recv() {
@@ -661,7 +675,7 @@ fn drain_sync(
                 Ok(()) => {
                     store.view(Some(status.profile.clone()));
                     s.profile = status.profile.clone();
-                    *graph = store.graph().map_err(std::io::Error::other)?;
+                    *graph = load_graph(store);
                     status.lines.push(
                         "Users, roles and warehouses are ready to browse; grants follow".into(),
                     );
@@ -682,7 +696,7 @@ fn drain_sync(
                         status.lines.extend(summary(&status.profile, &snap));
                         store.view(Some(status.profile.clone()));
                         s.profile = status.profile.clone();
-                        *graph = store.graph().map_err(std::io::Error::other)?;
+                        *graph = load_graph(store);
                         let partial = snap.datasets.iter().any(|d| d.error.is_some());
                         clean = !partial;
                         format!(
@@ -796,7 +810,7 @@ fn osc52(text: &str) -> String {
 
 async fn run_tui(
     store: &mut Store,
-    graph: &mut flurry_graph::Graph,
+    graph: &mut LazyGraph,
     mut s: State,
     theme: &ui::Theme,
 ) -> std::io::Result<()> {
@@ -831,7 +845,7 @@ async fn run_tui(
         let lines = match table.rows.get(cursor) {
             Some(row) => detail::lines(
                 store,
-                &*graph,
+                || graph.as_ref().map_err(String::clone),
                 entity,
                 &table,
                 row,
@@ -940,7 +954,7 @@ async fn run_tui(
         }
         if let Some(profile) = s.view.take() {
             store.view(Some(profile.clone()));
-            *graph = store.graph().map_err(std::io::Error::other)?;
+            *graph = load_graph(store);
             let tab = s.tab;
             s = State::new(tab);
             s.notice = Some(format!("Showing profile {profile}"));
