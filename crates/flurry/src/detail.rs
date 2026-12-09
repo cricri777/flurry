@@ -26,15 +26,19 @@ fn grant_lines(
     role: &str,
     is_open: &dyn Fn(&str) -> bool,
 ) -> Result<Vec<Line>, String> {
-    let Some(rows) = store.grants(role)? else {
+    let Some(counts) = store.grant_counts(role)? else {
         return Ok(vec![plain("grants: not collected, press R to sync".into())]);
     };
-    let mut out = vec![plain(format!("grants ({}):", rows.len()))];
-    for group in rows.chunk_by(|a, b| a[0] == b[0]) {
-        let kind = &group[0][0];
+    let total: usize = counts
+        .iter()
+        .filter_map(|c| c[1].parse::<usize>().ok())
+        .sum();
+    let mut out = vec![plain(format!("grants ({total}):"))];
+    for count in &counts {
+        let (kind, n) = (&count[0], &count[1]);
         let open = is_open(kind);
         out.push(Line {
-            text: format!("{} {kind} ({})", if open { "▾" } else { "▸" }, group.len()),
+            text: format!("{} {kind} ({n})", if open { "▾" } else { "▸" }),
             link: None,
             fold: Some(kind.clone()),
         });
@@ -47,11 +51,11 @@ fn grant_lines(
             "WAREHOUSE" => Some(Tab::Warehouses),
             _ => None,
         };
-        out.extend(group.iter().map(|r| Line {
-            text: format!("    {} on {}", r[1], r[2]),
+        out.extend(store.grants(role, kind)?.into_iter().map(|r| Line {
+            text: format!("    {} on {}", r[0], r[1]),
             link: tab.map(|tab| Link {
                 tab,
-                name: r[2].clone(),
+                name: r[1].clone(),
             }),
             fold: None,
         }));
@@ -95,8 +99,8 @@ pub fn chain(path: &AccessPath) -> String {
     }
 }
 
-fn access_verdict(graph: &Graph, user: &str, warehouse: &str) -> String {
-    match graph.access(user, warehouse, "USAGE") {
+fn access_verdict(graph: &Graph, assigned: &[String], warehouse: &str) -> String {
+    match graph.access(assigned, warehouse, "USAGE") {
         Access::Granted { paths, truncated } => {
             let extra = paths.len() - 1;
             let plus = if truncated { "+" } else { "" };
@@ -144,9 +148,10 @@ fn matching(lines: Vec<Line>, query: &str) -> Vec<Line> {
 
 // Detail lines of one list row: its columns, then the related entities; roles add their inheritance chains.
 // A non-empty `query` keeps only the matching lines, searching inside folds too.
-pub fn lines(
+// `graph` is asked for after the store is read, so a graph still being built overlaps with the reads.
+pub fn lines<'g>(
     store: &Store,
-    graph: &Graph,
+    graph: impl FnOnce() -> Result<&'g Graph, String>,
     entity: Entity,
     table: &Table,
     row: &[String],
@@ -162,6 +167,18 @@ pub fn lines(
         .map(|(h, v)| plain(format!("{h}: {}", if v.is_empty() { "-" } else { v })))
         .collect();
     let mut sections = store.related(entity, &row[0])?;
+    let grants = match entity {
+        Entity::Roles => grant_lines(store, &row[0], &is_open)?,
+        _ => Vec::new(),
+    };
+    let (warehouses, assigned) = match entity {
+        Entity::Users => (
+            store.list(Entity::Warehouses, "")?.rows,
+            store.roles_of(&row[0])?,
+        ),
+        _ => Default::default(),
+    };
+    let graph = graph()?;
     if matches!(entity, Entity::Roles) {
         let roles = |label, names: Vec<String>| Related {
             label,
@@ -172,7 +189,6 @@ pub fn lines(
         sections.push(roles("inherited by", graph.inheriting_roles(&row[0])));
     }
     if matches!(entity, Entity::Users) {
-        let warehouses = store.list(Entity::Warehouses, "")?.rows;
         sections.push(Related {
             label: "warehouse access (USAGE)",
             target: Entity::Warehouses,
@@ -180,7 +196,7 @@ pub fn lines(
                 .into_iter()
                 .map(|w| {
                     (
-                        format!("{}  {}", w[0], access_verdict(graph, &row[0], &w[0])),
+                        format!("{}  {}", w[0], access_verdict(graph, &assigned, &w[0])),
                         w[0].clone(),
                     )
                 })
@@ -201,7 +217,7 @@ pub fn lines(
         out.push(plain(String::new()));
         out.extend(lineage_lines(graph, &row[0], is_open(LINEAGE)));
         out.push(plain(String::new()));
-        out.extend(grant_lines(store, &row[0], &is_open)?);
+        out.extend(grants);
     }
     if !query.is_empty() {
         out = matching(out, query);
@@ -212,7 +228,7 @@ pub fn lines(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::collect::{Dataset, Grant, Snapshot, Warehouse, WarehousePrivilege};
+    use crate::collect::{Dataset, Grant, Snapshot, UserRole, Warehouse, WarehousePrivilege};
 
     #[test]
     fn role_detail_lists_fields_and_sections() {
@@ -221,9 +237,10 @@ mod tests {
             headers: vec!["name".into(), "owner".into()],
             rows: vec![],
         };
+        let graph = Graph::default();
         let out = lines(
             &store,
-            &Graph::default(),
+            || Ok(&graph),
             Entity::Roles,
             &table,
             &["ANALYST".into(), "SECURITYADMIN".into()],
@@ -248,7 +265,7 @@ mod tests {
         let text = |expanded: &[String]| -> Vec<String> {
             lines(
                 &store,
-                &graph,
+                || Ok(&graph),
                 Entity::Roles,
                 &table,
                 &["ANALYST".into()],
@@ -279,7 +296,7 @@ mod tests {
         };
         let out: Vec<String> = lines(
             &Store::in_memory(),
-            &graph,
+            || Ok(&graph),
             Entity::Roles,
             &table,
             &["ANALYST".into()],
@@ -324,7 +341,7 @@ mod tests {
         };
         let out = lines(
             &store,
-            &graph,
+            || Ok(&graph),
             Entity::Roles,
             &table,
             &["ANALYST".into()],
@@ -436,6 +453,12 @@ mod tests {
         let mut store = Store::in_memory();
         let snapshot = Snapshot {
             warehouses: vec![warehouse("WH_A"), warehouse("WH_B")],
+            user_roles: vec![UserRole {
+                user: "JANE".into(),
+                role: "ANALYST".into(),
+                granted_by: None,
+                created_on: None,
+            }],
             ..Snapshot::default()
         };
         store.save("test", &snapshot).unwrap();
@@ -445,7 +468,7 @@ mod tests {
         };
         lines(
             &store,
-            graph,
+            || Ok(graph),
             Entity::Users,
             &table,
             &["JANE".into()],
@@ -461,7 +484,6 @@ mod tests {
     #[test]
     fn user_detail_explains_warehouse_access() {
         let mut graph = Graph::default();
-        graph.add_user_role("JANE", "ANALYST");
         graph.add_role_edge("ANALYST", "READER");
         graph.add_warehouse_privilege("READER", "WH_A", "USAGE");
         let out = access_lines(&graph);

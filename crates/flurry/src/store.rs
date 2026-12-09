@@ -32,7 +32,9 @@ CREATE TABLE IF NOT EXISTS role_grants (
 CREATE INDEX IF NOT EXISTS i_users ON users (snapshot_id, name);
 CREATE INDEX IF NOT EXISTS i_roles ON roles (snapshot_id, name);
 CREATE INDEX IF NOT EXISTS i_warehouses ON warehouses (snapshot_id, name);
-CREATE INDEX IF NOT EXISTS i_role_grants ON role_grants (snapshot_id, role_name);
+-- Counts the grants of a role by object type from the index alone, to draw the folds.
+DROP INDEX IF EXISTS i_role_grants;
+CREATE INDEX IF NOT EXISTS i_role_grants_by_type ON role_grants (snapshot_id, role_name, granted_on);
 -- Covering indexes: the graph and the detail pane read a profile's grants from them alone,
 -- by either end, without scanning the other profiles' rows or touching the tables.
 DROP INDEX IF EXISTS i_user_roles;
@@ -520,8 +522,19 @@ impl Store {
             .collect()
     }
 
-    /// Grants of a role in the shown profile as (granted_on, privilege, name) rows, or `None` when they were not collected.
-    pub fn grants(&self, role: &str) -> Result<Option<Vec<Vec<String>>>, String> {
+    /// Roles assigned to a user in the shown profile, in name order.
+    pub fn roles_of(&self, user: &str) -> Result<Vec<String>, String> {
+        let sql = format!(
+            "SELECT role_name FROM user_roles WHERE user_name = ? AND {} ORDER BY 1",
+            self.scope()?
+        );
+        let rows = self.table(&sql, &[&user])?.rows;
+        Ok(rows.into_iter().map(|mut r| r.swap_remove(0)).collect())
+    }
+
+    /// Number of grants of a role in the shown profile as (granted_on, count) rows, or `None` when they were not collected.
+    /// A role can hold hundreds of thousands of grants, so only `grants` reads the rows themselves.
+    pub fn grant_counts(&self, role: &str) -> Result<Option<Vec<Vec<String>>>, String> {
         let latest = self.scope()?;
         let collected = self.table(
             &format!(
@@ -533,25 +546,34 @@ impl Store {
             return Ok(None);
         }
         let sql = format!(
-            "SELECT granted_on, privilege, name FROM role_grants WHERE role_name = ? AND {latest} ORDER BY granted_on, name, privilege"
+            "SELECT granted_on, COUNT(*) FROM role_grants WHERE role_name = ? AND {latest} GROUP BY granted_on"
         );
         Ok(Some(self.table(&sql, &[&role])?.rows))
     }
 
-    // Calls `f` with the text columns of each row, without building a table: the graph reads
-    // every grant of a profile at start, so it skips the per-cell strings of `table`.
-    fn each_row(&self, sql: &str, mut f: impl FnMut(&[&str])) -> Result<(), String> {
+    /// Grants of a role on one object type in the shown profile, as (privilege, name) rows.
+    pub fn grants(&self, role: &str, granted_on: &str) -> Result<Vec<Vec<String>>, String> {
+        let sql = format!(
+            "SELECT privilege, name FROM role_grants WHERE role_name = ? AND granted_on = ? AND {} ORDER BY name, privilege",
+            self.scope()?
+        );
+        Ok(self.table(&sql, &[&role, &granted_on])?.rows)
+    }
+
+    // Calls `f` with the first `N` text columns of each row, without allocating: the graph reads
+    // every role grant of a profile at start.
+    fn each_row<const N: usize>(
+        &self,
+        sql: &str,
+        mut f: impl FnMut([&str; N]),
+    ) -> Result<(), String> {
         let mut stmt = self.0.prepare(sql).map_err(e)?;
-        let n = stmt.column_count();
         let mut rows = stmt.query([]).map_err(e)?;
         while let Some(r) = rows.next().map_err(e)? {
-            let cells = (0..n)
-                .map(|i| match r.get_ref(i).map_err(e)? {
-                    rusqlite::types::ValueRef::Text(t) => Ok(std::str::from_utf8(t).unwrap_or("")),
-                    _ => Ok(""),
-                })
-                .collect::<Result<Vec<_>, String>>()?;
-            f(&cells);
+            f(std::array::from_fn(|i| match r.get_ref(i) {
+                Ok(rusqlite::types::ValueRef::Text(t)) => std::str::from_utf8(t).unwrap_or(""),
+                _ => "",
+            }));
         }
         Ok(())
     }
@@ -561,24 +583,32 @@ impl Store {
         let latest = self.scope()?;
         let mut g = flurry_graph::Graph::default();
         self.each_row(
-            &format!("SELECT user_name, role_name FROM user_roles WHERE {latest}"),
-            |r| g.add_user_role(r[0], r[1]),
-        )?;
-        self.each_row(
             &format!("SELECT parent, child FROM role_edges WHERE {latest}"),
-            |r| g.add_role_edge(r[0], r[1]),
+            |[parent, child]| g.add_role_edge(parent, child),
         )?;
         self.each_row(
             &format!(
                 "SELECT role_name, warehouse, privilege FROM warehouse_privileges WHERE {latest}"
             ),
-            |r| g.add_warehouse_privilege(r[0], r[1], r[2]),
+            |[role, warehouse, privilege]| g.add_warehouse_privilege(role, warehouse, privilege),
         )?;
         self.each_row(
             &format!("SELECT name FROM datasets WHERE {latest} AND error IS NOT NULL"),
-            |r| g.mark_incomplete(r[0]),
+            |[name]| g.mark_incomplete(name),
         )?;
         Ok(g)
+    }
+
+    /// Builds the graph on another thread and connection, so the caller's queries run meanwhile.
+    pub fn graph_in_background(
+        &self,
+    ) -> std::thread::JoinHandle<Result<flurry_graph::Graph, String>> {
+        let profile = self.1.clone();
+        std::thread::spawn(move || {
+            let mut store = Store::open()?;
+            store.view(profile);
+            store.graph()
+        })
     }
 
     /// True when the shown profile has an entity with exactly this name.
@@ -837,6 +867,7 @@ mod tests {
             "SELECT role_name FROM user_roles WHERE user_name = 'A' AND snapshot_id = 1",
             "SELECT user_name FROM user_roles WHERE role_name = 'A' AND snapshot_id = 1",
             "SELECT warehouse FROM warehouse_privileges WHERE role_name = 'A' AND snapshot_id = 1",
+            "SELECT granted_on, COUNT(*) FROM role_grants WHERE role_name = 'A' AND snapshot_id = 1 GROUP BY granted_on",
             "SELECT role_name FROM warehouse_privileges WHERE warehouse = 'A' AND snapshot_id = 1",
         ] {
             let plan: String =
@@ -886,7 +917,7 @@ mod tests {
         s.save("default", &snap).unwrap();
         let g = s.graph().unwrap();
         assert_eq!(
-            g.access("ALICE", "WH", "USAGE"),
+            g.access(&[], "WH", "USAGE"),
             flurry_graph::Access::Unknown {
                 missing: vec!["role_edges".into()]
             }
