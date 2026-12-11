@@ -1,5 +1,5 @@
 use crate::collect::STEPS;
-use crate::modes::{Focus, Mode, State, SyncStatus, Tab};
+use crate::modes::{Focus, LogView, Mode, State, SyncStatus, Tab};
 use crossterm::style::{Attribute, Color, Stylize};
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
@@ -155,6 +155,23 @@ fn sync_pane(
     pane(&title, body, width, true, t)
 }
 
+// As tall as the sync window: `rows` lines of the log.
+fn log_pane(log: &mut LogView, width: usize, rows: usize, t: &Theme) -> Vec<String> {
+    let inner = width.saturating_sub(2).max(1);
+    log.top = follow(log.top, log.cursor, rows, log.lines.len());
+    let body = (log.top..log.top + rows)
+        .map(|i| {
+            let line = fit(log.lines.get(i).map_or("", |l| l.as_str()), inner);
+            if i == log.cursor && i < log.lines.len() {
+                line.on(t.select).attribute(Attribute::Bold).to_string()
+            } else {
+                line
+            }
+        })
+        .collect();
+    pane("Last sync timings", body, width, true, t)
+}
+
 pub fn list_rows(height: usize) -> usize {
     height.saturating_sub(5).max(1)
 }
@@ -249,8 +266,10 @@ pub fn render(
         t,
     );
     let window = s.sync_status.as_ref().filter(|st| st.shown);
+    let log = s.log.as_mut().map(|log| log_pane(log, width, rows, t));
     let panes: Vec<String> = match (window, split, focus) {
         (Some(status), _, _) => sync_pane(status, s.tick, width, rows, t),
+        _ if log.is_some() => log.unwrap_or_default(),
         (None, true, _) => list.into_iter().zip(det).map(|(a, b)| a + &b).collect(),
         (None, false, Focus::List) => list,
         (None, false, Focus::Detail) => det,
@@ -293,6 +312,7 @@ pub fn render(
         Some(notice) => notice.as_str(),
         None if window.is_some_and(|st| st.finished) => "Enter/Esc close",
         None if window.is_some() => "Esc/q cancel  b hide",
+        None if s.log.is_some() => "j/k ^d/^u gg/G scroll  Esc/q close",
         None if s.sync_status.is_some() => &background,
         None if s.picker.as_ref().is_some_and(|p| p.view) => {
             "j/k ^d/^u choose  Enter show  Esc/q cancel"
@@ -307,7 +327,9 @@ pub fn render(
         None if s.focus == Focus::Detail => {
             "Enter open/fold  L/H lineage  ^O back  y copy  h list  / search  R sync  q quit"
         }
-        None => "Tab tabs  j/k ^d/^u move  l detail  y copy  / search  R sync  P profile  q quit",
+        None => {
+            "Tab tabs  j/k ^d/^u move  l detail  y copy  / search  R sync  :logs  P profile  q quit"
+        }
     };
     let place = format!(
         "{}/{}",

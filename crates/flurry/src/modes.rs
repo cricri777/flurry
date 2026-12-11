@@ -43,6 +43,26 @@ pub struct Picker {
     pub view: bool,
 }
 
+/// The window listing the last sync's timings.
+#[derive(Clone, PartialEq, Debug)]
+pub struct LogView {
+    pub lines: Vec<String>,
+    pub cursor: usize,
+    /// First visible row, kept between renders.
+    pub top: usize,
+}
+
+impl LogView {
+    /// Opens on the last line, where the summary is.
+    pub fn new(lines: Vec<String>) -> Self {
+        LogView {
+            cursor: lines.len().saturating_sub(1),
+            lines,
+            top: 0,
+        }
+    }
+}
+
 #[derive(Clone, PartialEq, Debug)]
 pub struct SyncStatus {
     pub profile: String,
@@ -121,6 +141,9 @@ pub struct State {
     /// One-shot message for the status line.
     pub notice: Option<String>,
     pub picker: Option<Picker>,
+    pub log: Option<LogView>,
+    /// `:logs` was entered; the caller reads the timings and opens `log`.
+    pub open_logs: bool,
     pub sync: Option<String>,
     /// Synced profile the caller should show next.
     pub view: Option<String>,
@@ -154,6 +177,8 @@ impl State {
             goto: None,
             notice: None,
             picker: None,
+            log: None,
+            open_logs: false,
             view: None,
             profile: String::new(),
             sync: None,
@@ -335,6 +360,22 @@ pub fn handle_key(mut s: State, key: Key, size: usize, page: usize, line: Option
             _ => {}
         }
     }
+    if let Some(log) = s.log.as_mut() {
+        let last = log.lines.len().saturating_sub(1);
+        match key {
+            Key::Char('g') if pending_g => log.cursor = 0,
+            Key::Char('g') => s.pending_g = true,
+            Key::Char('G') => log.cursor = last,
+            Key::Char('j') | Key::Down => log.cursor = (log.cursor + 1).min(last),
+            Key::Char('k') | Key::Up => log.cursor = log.cursor.saturating_sub(1),
+            Key::HalfDown | Key::HalfUp | Key::PageDown | Key::PageUp => {
+                log.cursor = jump(key, log.cursor, page, last)
+            }
+            Key::Esc | Key::Char('q') => s.log = None,
+            _ => {}
+        }
+        return s;
+    }
     if let Some(picker) = s.picker.as_mut() {
         let last = picker.profiles.len().saturating_sub(1);
         match key {
@@ -417,6 +458,7 @@ pub fn handle_key(mut s: State, key: Key, size: usize, page: usize, line: Option
         }
         (Mode::Command, Key::Enter) => {
             s.quit = matches!(s.buffer.as_str(), "q" | "quit");
+            s.open_logs = s.buffer == "logs";
             (s.mode, s.buffer) = (Mode::Normal, String::new());
         }
         (_, Key::Backspace) => {

@@ -39,6 +39,7 @@ flurry [command]
 - `--theme terminal|latte|frappe|macchiato|mocha` (or `FLURRY_THEME`, or `theme` in the [config file](#flurry-configuration)) picks the colors; `terminal` (default) follows the terminal's palette and the others are [Catppuccin](https://catppuccin.com) flavors in truecolor.
 - A user's details list `USAGE` access per warehouse (`ACCESS`, `NO ACCESS`, `UNKNOWN / INCOMPLETE`), like `flurry access`.
 - `R` opens a profile picker over the connections of the [Snowflake config](#snowflake-configuration) (`j`/`k` choose, `Enter` syncs, `Esc` or `q` cancels). The sync runs in the background and a window shows a spinner, a step bar (`[█████░░░░░] 2/2 grants`) and the log; `Esc`, `q` or `x` cancels the sync, including a pending login or running query, and the window closes by itself when the sync completes cleanly (after a failure or failed datasets it stays open and `Enter` closes it); `b` hides it so you keep browsing while the status line shows the progress, then `R` reopens it and `x` cancels. A sync finished while hidden reports in the status line; the synced profile is then shown, also from an empty database. The TUI cannot ask for an MFA passcode, so set `passcode` in the connection or reuse the cached login of a previous `flurry sync`.
+- `:logs` opens the timings of the last sync, one line per statement from `sync.log` ([Sync](#sync)), opened on the summary; `j`/`k`, `gg`/`G`, `Ctrl+d`/`Ctrl+u` scroll and `Esc` or `q` close it.
 - `P` opens a picker over the synced profiles and `Enter` shows the chosen one; the list title names the profile shown (`Roles · prod`).
 - `/` filters the focused pane (`Esc` clears it): the list by name, or the detail lines, including folded ones, until you leave the details.
 - `n`/`N` select the next/previous match of the focused pane, wrapping around.
@@ -54,6 +55,7 @@ flurry [command]
 - A sync is written in one transaction, so a failed sync keeps the profile's previous data.
 - If the active role is denied a grant query, the rest is still saved, `status` shows that dataset as `FAILED` with the error (its data is unknown, not empty) and `sync` exits with status 1; any other error aborts the sync.
 - Only `SHOW` and `SELECT` statements are ever sent, and user email addresses are not collected.
+- `sync` and `R` append the duration of every statement and local step to `$XDG_DATA_HOME/flurry/sync.log` (default `~/.local/share`), with UTC timestamps and the Snowflake query id; `server` is the wait for Snowflake and `download` the result chunks.
 
 ## Local files
 
