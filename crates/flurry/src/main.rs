@@ -4,6 +4,7 @@ mod detail;
 mod modes;
 mod session;
 mod store;
+mod trace;
 mod ui;
 
 use clap::{Args, Parser, Subcommand, ValueEnum};
@@ -19,7 +20,7 @@ use serde_json::{Value, json};
 use session::Session;
 use std::io::{Write, stdout};
 use std::sync::{LazyLock, mpsc};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use store::{Entity, Store, Table};
 use tokio::sync::oneshot;
 
@@ -251,8 +252,36 @@ async fn collect_snapshot(
     log: &(dyn Fn(&str) + Send + Sync),
     can_prompt: bool,
 ) -> Result<collect::Snapshot, String> {
-    let session = Session::connect(&config::load(profile)?, log, can_prompt).await?;
-    collect::collect(&session, log, &|_| {}).await
+    trace::enable();
+    let started = Instant::now();
+    let name = profile.unwrap_or(DEFAULT_PROFILE);
+    trace::line(&format!("sync start profile={name}"));
+    let result = async {
+        let session = Session::connect(&config::load(profile)?, log, can_prompt).await?;
+        collect::collect(&session, log, &|_| {}).await
+    }
+    .await;
+    trace_end(name, started, &result);
+    result
+}
+
+fn trace_end(profile: &str, started: Instant, result: &Result<collect::Snapshot, String>) {
+    let outcome = match result {
+        Ok(_) => "ok".to_string(),
+        Err(e) => format!("failed: {e}"),
+    };
+    trace::line(&format!(
+        "sync end profile={profile} total={} {outcome}",
+        trace::secs(started.elapsed())
+    ));
+}
+
+// Times a local step, which a reload spends besides the Snowflake queries.
+fn timed<T>(what: &str, step: impl FnOnce() -> T) -> T {
+    let started = Instant::now();
+    let out = step();
+    trace::line(&format!("{what} {}", trace::secs(started.elapsed())));
+    out
 }
 
 // Name a sync without `-p` is stored under.
@@ -276,7 +305,8 @@ async fn sync(p: &Profile) -> Result<(), String> {
     let profile = p.profile.as_deref();
     let snap = collect_snapshot(profile, &|line| eprintln!("{line}"), true).await?;
     let name = profile.unwrap_or(DEFAULT_PROFILE);
-    Store::open()?.save(name, &snap)?;
+    let mut store = Store::open()?;
+    timed("save snapshot", || store.save(name, &snap))?;
     for line in summary(name, &snap) {
         println!("{line}");
     }
@@ -649,9 +679,12 @@ fn start_sync(profile: String) -> RunningSync {
         let listed = move |snap: &collect::Snapshot| {
             let _ = listed_tx.send(SyncMsg::Listed(Box::new(snap.clone())));
         };
-        let result = collect_cancellable(&profile, &log, &listed, cancelled)
-            .await
-            .map(Box::new);
+        trace::enable();
+        let started = Instant::now();
+        trace::line(&format!("sync start profile={profile}"));
+        let result = collect_cancellable(&profile, &log, &listed, cancelled).await;
+        trace_end(&profile, started, &result);
+        let result = result.map(Box::new);
         let _ = tx.send(SyncMsg::Done(result));
     });
     RunningSync { task, rx, cancel }
@@ -671,22 +704,24 @@ fn drain_sync(
         };
         match msg {
             SyncMsg::Line(line) => status.log(line),
-            SyncMsg::Listed(snap) => match store.save_listed(&status.profile, &snap) {
-                Ok(()) => {
-                    store.view(Some(status.profile.clone()));
-                    s.profile = status.profile.clone();
-                    *graph = load_graph(store);
-                    status.lines.push(
-                        "Users, roles and warehouses are ready to browse; grants follow".into(),
-                    );
+            SyncMsg::Listed(snap) => {
+                match timed("save lists", || store.save_listed(&status.profile, &snap)) {
+                    Ok(()) => {
+                        store.view(Some(status.profile.clone()));
+                        s.profile = status.profile.clone();
+                        *graph = load_graph(store);
+                        status.lines.push(
+                            "Users, roles and warehouses are ready to browse; grants follow".into(),
+                        );
+                    }
+                    Err(e) => status
+                        .lines
+                        .push(format!("Could not show the lists yet: {e}")),
                 }
-                Err(e) => status
-                    .lines
-                    .push(format!("Could not show the lists yet: {e}")),
-            },
+            }
             SyncMsg::Done(result) => {
                 let saved = result.and_then(|snap| {
-                    store.save(&status.profile, &snap)?;
+                    timed("save snapshot", || store.save(&status.profile, &snap))?;
                     Ok(snap)
                 });
                 let ok = saved.is_ok();

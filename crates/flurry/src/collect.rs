@@ -1,6 +1,8 @@
 use crate::session::{Rows, Session};
 use crate::store::Entity;
+use crate::trace;
 use futures_util::{StreamExt, TryStreamExt, stream};
+use std::time::{Duration, Instant};
 
 type Field = Option<String>;
 
@@ -119,9 +121,51 @@ fn short(sql: &str) -> String {
 
 // Runs a statement, logging it with its row count in one line since statements run concurrently.
 async fn run(s: &Session, log: Log<'_>, sql: &str) -> Result<Rows, String> {
-    let r = s.query(sql).await?;
-    log(&format!("> {}: {} rows", short(sql), r.rows.len()));
+    let (r, took) = timed(s, sql).await?;
+    log(&format!(
+        "> {}: {} rows in {}",
+        short(sql),
+        r.rows.len(),
+        trace::secs(took)
+    ));
     Ok(r)
+}
+
+async fn timed(s: &Session, sql: &str) -> Result<(Rows, Duration), String> {
+    let started = Instant::now();
+    let rows = s.query(sql).await?;
+    Ok((rows, started.elapsed()))
+}
+
+const SLOWEST: usize = 5;
+
+// Logs to the sync window and to the timing log.
+fn report(log: Log<'_>, line: &str) {
+    log(line);
+    trace::line(line);
+}
+
+// Sums up a concurrent batch: wall time against the time of each statement, then the slowest ones.
+fn report_timings(log: Log<'_>, sql: &[String], took: &[Duration], wall: Duration) {
+    let mut order: Vec<usize> = (0..took.len()).collect();
+    order.sort_by_key(|&i| std::cmp::Reverse(took[i]));
+    let Some(&median) = order.get(order.len() / 2) else {
+        return;
+    };
+    report(
+        log,
+        &format!(
+            "  {} statements in {} (sum {}, median {}, max {})",
+            took.len(),
+            trace::secs(wall),
+            trace::secs(took.iter().sum()),
+            trace::secs(took[median]),
+            trace::secs(took[order[0]]),
+        ),
+    );
+    for &i in order.iter().take(SLOWEST) {
+        report(log, &format!("  slow {} {}", trace::secs(took[i]), sql[i]));
+    }
 }
 
 // Pages through SHOW <object> with LIMIT/FROM until a short page is returned.
@@ -421,7 +465,7 @@ pub async fn collect(
     log: Log<'_>,
     listed: &(dyn Fn(&Snapshot) + Sync),
 ) -> Result<Snapshot, String> {
-    let started = std::time::Instant::now();
+    let started = Instant::now();
     let mut snap = Snapshot::default();
 
     log("Collecting users, roles and warehouses...");
@@ -446,6 +490,10 @@ pub async fn collect(
     ] {
         snap.datasets.push(dataset(name, source, None, rows));
     }
+    report(
+        log,
+        &format!("Lists collected in {}", trace::secs(started.elapsed())),
+    );
     listed(&snap);
 
     if snap.roles.len() <= FANOUT_MAX_ROLES {
@@ -455,10 +503,10 @@ pub async fn collect(
         log("Collecting grants from ACCOUNT_USAGE (can take a few minutes)...");
         usage_grants(s, log, &mut snap).await?;
     }
-    log(&format!(
-        "Collected in {:.1}s",
-        started.elapsed().as_secs_f32()
-    ));
+    report(
+        log,
+        &format!("Collected in {}", trace::secs(started.elapsed())),
+    );
     Ok(snap)
 }
 
@@ -483,14 +531,17 @@ async fn show_grants(s: &Session, log: Log<'_>, snap: &mut Snapshot) -> Result<(
         snap.roles.len()
     ));
     // Collected first: a lazy closure here makes the sync future fail the `Send` check of `tokio::spawn`.
-    let queries: Vec<_> = sql.iter().map(|q| s.query(q)).collect();
-    let results: Result<Vec<Rows>, String> = stream::iter(queries)
+    let queries: Vec<_> = sql.iter().map(|q| timed(s, q)).collect();
+    let started = Instant::now();
+    let results: Result<Vec<(Rows, Duration)>, String> = stream::iter(queries)
         .buffered(CONCURRENCY)
         .try_collect()
         .await;
     let (to, of) = ("SHOW GRANTS TO ROLE", "SHOW GRANTS OF ROLE");
     match results {
         Ok(results) => {
+            let (results, took): (Vec<Rows>, Vec<Duration>) = results.into_iter().unzip();
+            report_timings(log, &sql, &took, started.elapsed());
             log(&format!(
                 "  {} rows",
                 results.iter().map(|r| r.rows.len()).sum::<usize>()

@@ -54,6 +54,7 @@ flurry [command]
 - A sync is written in one transaction, so a failed sync keeps the profile's previous data.
 - If the active role is denied a grant query, the rest is still saved, `status` shows that dataset as `FAILED` with the error (its data is unknown, not empty) and `sync` exits with status 1; any other error aborts the sync.
 - Only `SHOW` and `SELECT` statements are ever sent, and user email addresses are not collected.
+- `sync` and `R` append the duration of every statement and local step to `$XDG_DATA_HOME/flurry/sync.log` (default `~/.local/share`), with UTC timestamps and the Snowflake query id; `server` is the wait for Snowflake and `download` the result chunks.
 
 ## Local files
 

@@ -1,8 +1,10 @@
 use crate::config::{self, Connection};
+use crate::trace;
 use futures_util::{StreamExt, stream};
 use serde_json::{Value, json};
 use std::process::Command;
 use std::sync::Mutex;
+use std::time::Instant;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
 use uuid::Uuid;
@@ -15,6 +17,16 @@ pub struct Session {
     token: String,
     /// Request id and SQL of the statement in flight.
     running: Mutex<Option<(String, String)>>,
+}
+
+/// What the timing log says about one statement.
+#[derive(Default)]
+struct Stats {
+    server: std::time::Duration,
+    chunks: usize,
+    polls: u32,
+    retries: u32,
+    query_id: String,
 }
 
 /// Result rows as strings, with column names lowercased.
@@ -181,7 +193,7 @@ const RETRIES: u32 = 5;
 const CHUNKS_AT_ONCE: usize = 8;
 
 // Sends the request, retrying while Snowflake throttles it (HTTP 429 or 503).
-async fn post(mut req: reqwest::RequestBuilder) -> Result<Value, String> {
+async fn post(mut req: reqwest::RequestBuilder) -> Result<(Value, u32), String> {
     let mut wait = RETRY_FIRST;
     for attempt in 0.. {
         let again = req.try_clone();
@@ -197,7 +209,7 @@ async fn post(mut req: reqwest::RequestBuilder) -> Result<Value, String> {
                 req = next;
             }
             _ => {
-                return resp.json().await.map_err(|_| {
+                return resp.json().await.map(|v| (v, attempt)).map_err(|_| {
                     format!(
                         "Unexpected response from Snowflake (HTTP {status}); check the account identifier"
                     )
@@ -221,6 +233,21 @@ impl Session {
 
     /// Reuses a cached session token while it is valid, otherwise logs in with the configured authenticator.
     pub async fn connect(
+        c: &Connection,
+        log: &(dyn Fn(&str) + Send + Sync),
+        can_prompt: bool,
+    ) -> Result<Self, String> {
+        let started = Instant::now();
+        let session = Self::authenticate(c, log, can_prompt).await;
+        let took = trace::secs(started.elapsed());
+        trace::line(&format!("connect {took} ok={}", session.is_ok()));
+        if session.is_ok() {
+            log(&format!("Connected in {took}"));
+        }
+        session
+    }
+
+    async fn authenticate(
         c: &Connection,
         log: &(dyn Fn(&str) + Send + Sync),
         can_prompt: bool,
@@ -268,7 +295,8 @@ impl Session {
                 "CLIENT_APP_ID": APP.0, "CLIENT_APP_VERSION": APP.1,
             }})),
         )
-        .await?;
+        .await?
+        .0;
         let data = check(&auth)?;
         let sso_url = data["ssoUrl"].as_str().ok_or("No ssoUrl in response")?;
         let proof = data["proofKey"].as_str().ok_or("No proofKey in response")?;
@@ -368,7 +396,8 @@ impl Session {
                 .query(&query)
                 .json(&json!({ "data": data })),
         )
-        .await?;
+        .await?
+        .0;
         let d = check(&login)?;
         let token = d["token"].as_str().ok_or("No session token")?.to_string();
         if c.get("authenticator").is_some() {
@@ -389,6 +418,28 @@ impl Session {
     /// Runs a read-only statement and returns all rows, following result chunks.
     pub async fn query(&self, sql: &str) -> Result<Rows, String> {
         guard(sql)?;
+        let started = Instant::now();
+        let mut stats = Stats::default();
+        let result = self.execute(sql, &mut stats).await;
+        let outcome = match &result {
+            Ok(r) => format!("rows={}", r.rows.len()),
+            Err(e) => format!("error=\"{e}\""),
+        };
+        trace::line(&format!(
+            "query total={} server={} download={} {outcome} chunks={} polls={} retries={} id={} sql={sql}",
+            trace::secs(started.elapsed()),
+            trace::secs(stats.server),
+            trace::secs(started.elapsed().saturating_sub(stats.server)),
+            stats.chunks,
+            stats.polls,
+            stats.retries,
+            stats.query_id,
+        ));
+        result
+    }
+
+    async fn execute(&self, sql: &str, stats: &mut Stats) -> Result<Rows, String> {
+        let started = Instant::now();
         let id = rid();
         *self.running.lock().unwrap() = Some((id.clone(), sql.to_string()));
         let sent = post(
@@ -405,15 +456,21 @@ impl Session {
         )
         .await;
         let v = match sent {
-            Ok(v) => self.wait_result(v).await,
+            Ok((v, retries)) => {
+                stats.retries = retries;
+                self.wait_result(v, stats).await
+            }
             Err(e) => Err(e),
         };
         self.running.lock().unwrap().take();
+        stats.server = started.elapsed();
         let v = v?;
+        stats.query_id = v["data"]["queryId"].as_str().unwrap_or("-").to_string();
         let d = check(&v)?;
         let mut rows = rows_from(d);
         // Large results come in chunks, downloaded concurrently and appended in order.
         let chunks: Vec<_> = d["chunks"].as_array().into_iter().flatten().collect();
+        stats.chunks = chunks.len();
         let downloads: Vec<_> = chunks.into_iter().map(|c| self.chunk(d, c)).collect();
         let mut pages = stream::iter(downloads).buffered(CHUNKS_AT_ONCE);
         while let Some(page) = pages.next().await {
@@ -440,17 +497,20 @@ impl Session {
     }
 
     // Snowflake answers a query running past ~45s with an in-progress code; its result is polled from `getResultUrl`.
-    async fn wait_result(&self, mut v: Value) -> Result<Value, String> {
+    async fn wait_result(&self, mut v: Value, stats: &mut Stats) -> Result<Value, String> {
         while is_in_progress(&v) {
             let url = v["data"]["getResultUrl"]
                 .as_str()
                 .ok_or("Query in progress without getResultUrl")?;
             tokio::time::sleep(POLL_INTERVAL).await;
-            v = post(self.http.get(format!("{}{url}", self.base)).header(
+            let (next, retries) = post(self.http.get(format!("{}{url}", self.base)).header(
                 "Authorization",
                 format!("Snowflake Token=\"{}\"", self.token),
             ))
             .await?;
+            v = next;
+            stats.polls += 1;
+            stats.retries += retries;
         }
         Ok(v)
     }
