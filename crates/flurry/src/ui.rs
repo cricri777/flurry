@@ -328,7 +328,7 @@ pub fn render(
             "Enter open/fold  L/H lineage  ^O back  y copy  h list  / search  R sync  q quit"
         }
         None => {
-            "Tab tabs  j/k ^d/^u move  l detail  y copy  / search  R sync  T log  P profile  q quit"
+            "Tab tabs  j/k ^d/^u move  l detail  y copy  / search  R sync  :logs  P profile  q quit"
         }
     };
     let place = format!(

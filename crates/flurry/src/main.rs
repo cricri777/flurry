@@ -735,7 +735,7 @@ fn drain_sync(
                         let partial = snap.datasets.iter().any(|d| d.error.is_some());
                         clean = !partial;
                         format!(
-                            "Sync {} done{}  T log",
+                            "Sync {} done{}  :logs",
                             status.profile,
                             if partial {
                                 " (some datasets failed)"
@@ -982,23 +982,16 @@ async fn run_tui(
             });
             continue;
         }
-        if s.mode == Mode::Normal
-            && s.picker.is_none()
-            && s.log.is_none()
-            && !s.sync_status.as_ref().is_some_and(|st| st.shown)
-            && matches!(key, Key::Char('T'))
-        {
+        let line = lines.get(s.scroll);
+        s = handle_key(s, key, size, ui::list_rows(h as usize), line);
+        if std::mem::take(&mut s.open_logs) {
             let timings = trace::last_run();
             if timings.is_empty() {
                 s.notice = Some("No sync timings yet: press R to sync".into());
             } else {
-                s.notice = None;
                 s.log = Some(LogView::new(timings));
             }
-            continue;
         }
-        let line = lines.get(s.scroll);
-        s = handle_key(s, key, size, ui::list_rows(h as usize), line);
         if s.sync_status.is_none()
             && let Some(RunningSync { task, cancel, .. }) = running.take()
         {

@@ -142,6 +142,8 @@ pub struct State {
     pub notice: Option<String>,
     pub picker: Option<Picker>,
     pub log: Option<LogView>,
+    /// `:logs` was entered; the caller reads the timings and opens `log`.
+    pub open_logs: bool,
     pub sync: Option<String>,
     /// Synced profile the caller should show next.
     pub view: Option<String>,
@@ -176,6 +178,7 @@ impl State {
             notice: None,
             picker: None,
             log: None,
+            open_logs: false,
             view: None,
             profile: String::new(),
             sync: None,
@@ -368,7 +371,7 @@ pub fn handle_key(mut s: State, key: Key, size: usize, page: usize, line: Option
             Key::HalfDown | Key::HalfUp | Key::PageDown | Key::PageUp => {
                 log.cursor = jump(key, log.cursor, page, last)
             }
-            Key::Esc | Key::Char('q' | 'T') => s.log = None,
+            Key::Esc | Key::Char('q') => s.log = None,
             _ => {}
         }
         return s;
@@ -455,6 +458,7 @@ pub fn handle_key(mut s: State, key: Key, size: usize, page: usize, line: Option
         }
         (Mode::Command, Key::Enter) => {
             s.quit = matches!(s.buffer.as_str(), "q" | "quit");
+            s.open_logs = s.buffer == "logs";
             (s.mode, s.buffer) = (Mode::Normal, String::new());
         }
         (_, Key::Backspace) => {
