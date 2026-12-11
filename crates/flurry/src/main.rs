@@ -15,7 +15,7 @@ use crossterm::{
 };
 use detail::chain;
 use flurry_graph::{Access, Graph};
-use modes::{Focus, Key, Mode, Picker, State, SyncStatus, Tab, handle_key};
+use modes::{Focus, Key, LogView, Mode, Picker, State, SyncStatus, Tab, handle_key};
 use serde_json::{Value, json};
 use session::Session;
 use std::io::{Write, stdout};
@@ -735,7 +735,7 @@ fn drain_sync(
                         let partial = snap.datasets.iter().any(|d| d.error.is_some());
                         clean = !partial;
                         format!(
-                            "Sync {} done{}",
+                            "Sync {} done{}  T log",
                             status.profile,
                             if partial {
                                 " (some datasets failed)"
@@ -766,6 +766,7 @@ fn drain_sync(
 fn key_is_picker_request(s: &State, key: Key) -> bool {
     s.mode == Mode::Normal
         && s.picker.is_none()
+        && s.log.is_none()
         && s.sync_status.is_none()
         && matches!(key, Key::Char('R'))
 }
@@ -958,6 +959,7 @@ async fn run_tui(
         }
         if s.mode == Mode::Normal
             && s.picker.is_none()
+            && s.log.is_none()
             && !s.sync_status.as_ref().is_some_and(|st| st.shown)
             && matches!(key, Key::Char('P'))
         {
@@ -966,6 +968,7 @@ async fn run_tui(
         }
         if s.mode == Mode::Normal
             && s.picker.is_none()
+            && s.log.is_none()
             && !s.sync_status.as_ref().is_some_and(|st| st.shown)
             && matches!(key, Key::Char('y'))
         {
@@ -977,6 +980,21 @@ async fn run_tui(
                 }
                 None => "Nothing to copy".into(),
             });
+            continue;
+        }
+        if s.mode == Mode::Normal
+            && s.picker.is_none()
+            && s.log.is_none()
+            && !s.sync_status.as_ref().is_some_and(|st| st.shown)
+            && matches!(key, Key::Char('T'))
+        {
+            let timings = trace::last_run();
+            if timings.is_empty() {
+                s.notice = Some("No sync timings yet: press R to sync".into());
+            } else {
+                s.notice = None;
+                s.log = Some(LogView::new(timings));
+            }
             continue;
         }
         let line = lines.get(s.scroll);
